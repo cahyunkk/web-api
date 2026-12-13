@@ -89,7 +89,9 @@ function router(deps) {
     if (password.length < 8) {
       setFlash(req, 'bad', 'Password minimal 8 karakter.'); return res.redirect('/daftar');
     }
-    if (db.get('SELECT id FROM users WHERE username = ?', username)) {
+    // cek peka-huruf-kecil (Wang & wang = kembar) — index unik lower(username)
+    // juga menjaga ini di lapis DB
+    if (db.get('SELECT id FROM users WHERE lower(username) = lower(?)', username)) {
       setFlash(req, 'bad', 'Username sudah dipakai.'); return res.redirect('/daftar');
     }
 
@@ -100,7 +102,8 @@ function router(deps) {
     }
 
     const hash = bcrypt.hashSync(password, 10);
-    const affCode = util.randomHex(6);
+    let affCode = util.randomHex(6);
+    while (db.get('SELECT id FROM users WHERE aff_code = ?', affCode)) affCode = util.randomHex(6);
     const info = db.run(
       `INSERT INTO users (username, email, password_hash, role, status, created_at,
         display_name, aff_code, inviter_id)
@@ -124,11 +127,13 @@ function router(deps) {
   }));
 
   r.post('/masuk', wrap(async (req, res) => {
-    const g = auth.guardForm(req, { key: 'masuk', max: 8, windowSec: 900 });
+    // hit:false -> hanya cek; percobaan SUKSES tidak dihitung (IP/NAT bersama
+    // tidak terkunci oleh user yang berhasil login)
+    const g = auth.guardForm(req, { key: 'masuk', max: 8, windowSec: 900, hit: false });
     if (!g.ok) { setFlash(req, 'bad', g.reason); return res.redirect('/masuk'); }
 
     const ts = await auth.verifyTurnstile(req.body['cf-turnstile-response'], req.ip);
-    if (!ts) { setFlash(req, 'bad', 'Verifikasi keamanan gagal. Coba lagi.'); return res.redirect('/masuk'); }
+    if (!ts) { auth.catatGagal(req, 'masuk'); setFlash(req, 'bad', 'Verifikasi keamanan gagal. Coba lagi.'); return res.redirect('/masuk'); }
 
     const username = String(req.body.username || '').trim();
     const password = String(req.body.password || '');
@@ -136,6 +141,7 @@ function router(deps) {
 
     const user = db.get('SELECT * FROM users WHERE username = ? OR email = ?', username, username);
     if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+      auth.catatGagal(req, 'masuk'); // hanya GAGAL yang menghitung
       setFlash(req, 'bad', 'Username atau password salah.');
       return res.redirect('/masuk' + (next ? '?next=' + encodeURIComponent(next) : ''));
     }
@@ -143,6 +149,7 @@ function router(deps) {
       setFlash(req, 'bad', 'Akun tidak aktif. Hubungi admin.');
       return res.redirect('/masuk');
     }
+    auth.resetGagal(req, 'masuk'); // sukses -> bersihkan jejak IP
     db.run('UPDATE users SET last_login_at = ? WHERE id = ?', util.now(), user.id);
     const sess = auth.createSession(db, user.id, req.ip);
     auth.setSessionCookie(res, sess.sid, sess.expires);
@@ -165,60 +172,90 @@ function router(deps) {
   }));
 
   // ---------- top up ----------
+  // GET = tampilan saja (form / halaman order). Pembuatan order lewat POST
+  // supaya refresh browser tidak membuat order baru.
   r.get('/topup', auth.requireLogin, wrap(async (req, res) => {
     const kategori = req.query.kategori === 'hype' ? 'hype' : 'murmer';
-
-    // ada order aktif ditampilkan ulang?
     const orderId = req.query.order;
     if (orderId) {
       const o = db.get('SELECT * FROM topup_orders WHERE order_id = ? AND user_id = ?', orderId, req.user.id);
       if (o) return res.send(await renderTopupOrder(req, o));
     }
+    res.send(V.topup({
+      user: req.user, notice: noticeText(), flash: getFlash(req),
+      kategori, order: null,
+    }));
+  }));
 
-    const nominal = Math.floor(Number(req.query.nominal));
-    if (!req.query.nominal) {
-      return res.send(V.topup({
-        user: req.user, notice: noticeText(), flash: getFlash(req),
-        kategori, order: null,
-      }));
-    }
+  r.post('/topup', auth.requireLogin, wrap(async (req, res) => {
+    const kategori = req.body.kategori === 'hype' ? 'hype' : 'murmer';
+    const nominal = Math.floor(Number(req.body.nominal));
+    const balik = '/topup?kategori=' + kategori;
     if (!Number.isFinite(nominal) || nominal < cfg.topupMinRupiah) {
       setFlash(req, 'bad', `Nominal minimum ${util.fmtRp(cfg.topupMinRupiah)}.`);
-      return res.redirect('/topup?kategori=' + kategori);
+      return res.redirect(balik);
+    }
+    if (nominal > cfg.topupMaxRupiah) {
+      setFlash(req, 'bad', `Nominal maksimum ${util.fmtRp(cfg.topupMaxRupiah)}.`);
+      return res.redirect(balik);
     }
 
-    // buat order
-    const kodeUnik = util.uniqueCode();
-    const order_id = 'WH' + Date.now().toString(36).toUpperCase() + util.randomHex(3).toUpperCase();
-    let qrisRef = '', qrPayload = '';
-    try {
-      const hasil = await wangpay.buatOrder({
-        nominalRupiah: nominal, kodeUnik, kategori,
-        username: req.user.username, orderId: order_id,
-      });
-      qrisRef = hasil.ref;
-      qrPayload = hasil.qrPayload;
-    } catch (e) {
-      console.error('[topup] WangPay gagal:', e.message);
-      setFlash(req, 'bad', 'Gateway pembayaran sedang tidak tersedia. Coba lagi nanti.');
-      return res.redirect('/topup?kategori=' + kategori);
-    }
-
-    const units = util.rupiahToUnits(nominal);
-    db.run(
-      `INSERT INTO topup_orders
-       (order_id, user_id, category, nominal_units, nominal_rupiah, kode_unik, total_bayar,
-        status, qris_ref, created_at)
-       VALUES (?,?,?,?,?,?,?, 'pending', ?, ?)`,
-      order_id, req.user.id, kategori, units, nominal, kodeUnik,
-      nominal + kodeUnik, qrisRef, util.now()
+    // order aktif identik (user+kategori+nominal, masih dalam TTL) -> pakai ulang:
+    // refresh / klik ganda tidak menggandakan order
+    const ttl = cfg.topupOrderTtlSec;
+    const aktif = db.get(
+      `SELECT * FROM topup_orders
+        WHERE user_id = ? AND category = ? AND nominal_rupiah = ?
+          AND status IN ('pending','menunggu_konfirmasi') AND created_at >= ?`,
+      req.user.id, kategori, nominal, util.now() - ttl
     );
-    // simpan payload QRIS sementara di settings (bisa juga di order; cukup untuk render)
-    db.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)',
-      'qr:' + order_id, qrPayload);
+    if (aktif) return res.redirect('/topup?order=' + encodeURIComponent(aktif.order_id));
 
-    const o = db.get('SELECT * FROM topup_orders WHERE order_id = ?', order_id);
-    res.redirect('/topup?order=' + encodeURIComponent(order_id));
+    // buat order di WangPay: NOMINAL BERSIH; total + kode unik dari respons WangPay
+    let hasil = null;
+    let tabrakan = false;
+    for (let percobaan = 0; percobaan < 5; percobaan++) {
+      const order_id = 'WH' + Date.now().toString(36).toUpperCase() + util.randomHex(3).toUpperCase();
+      try {
+        hasil = await wangpay.buatOrder({
+          nominalRupiah: nominal, kategori,
+          username: req.user.username, orderId: order_id,
+        });
+      } catch (e) {
+        console.error('[topup] WangPay gagal:', e.message);
+        setFlash(req, 'bad', 'Gateway pembayaran sedang tidak tersedia. Coba lagi nanti.');
+        return res.redirect(balik);
+      }
+      // total_bayar harus unik antar order aktif (pencocokan GoBiz ambigu bila sama)
+      const bentrok = db.get(
+        `SELECT order_id FROM topup_orders
+          WHERE total_bayar = ? AND status IN ('pending','menunggu_konfirmasi')
+            AND created_at >= ? AND order_id != ?`,
+        hasil.totalRupiah, util.now() - ttl, order_id
+      );
+      if (!bentrok) {
+        const units = util.rupiahToUnits(nominal);
+        const kodeUnik = Number(hasil.kodeUnik) || 0;
+        db.run(
+          `INSERT INTO topup_orders
+           (order_id, user_id, category, nominal_units, nominal_rupiah, kode_unik, total_bayar,
+            status, qris_ref, created_at)
+           VALUES (?,?,?,?,?,?,?, 'pending', ?, ?)`,
+          order_id, req.user.id, kategori, units, nominal, kodeUnik,
+          hasil.totalRupiah || (nominal + kodeUnik), hasil.ref, util.now()
+        );
+        db.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)',
+          'qr:' + order_id, hasil.qrPayload);
+        return res.redirect('/topup?order=' + encodeURIComponent(order_id));
+      }
+      tabrakan = true;
+      // tabrakan kode unik -> ulangi (dry-run menghasilkan kode unik baru)
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    setFlash(req, 'bad', tabrakan
+      ? 'Sedang banyak order aktif dengan nominal sama. Coba lagi beberapa saat.'
+      : 'Gateway pembayaran sedang tidak tersedia. Coba lagi nanti.');
+    return res.redirect(balik);
   }));
 
   async function renderTopupOrder(req, o) {
@@ -288,10 +325,55 @@ function router(deps) {
       }
       db.run('UPDATE topup_orders SET status = ?, paid_at = ?, referral_granted = ? WHERE id = ?',
         'lunas', util.now(), referralUnit, orderId);
-      // catat juga sebagai log topup di riwayat pemakaian? tidak — riwayat top up dari orders
+      // payload QRIS tak lagi perlu setelah lunas (settings jangan menumpuk)
+      db.run('DELETE FROM settings WHERE key = ?', 'qr:' + o.order_id);
     });
   }
   deps.lunasiOrder = lunasiOrder;
+
+  /**
+   * Poller latar top up (KRITIS #5): cek status order pending berkala supaya
+   * saldo masuk walau pembeli menutup tab setelah membayar. lunasiOrder
+   * idempoten — aman dipanggil berulang. Juga menandai QR kedaluwarsa (TTL).
+   * @returns {Promise<{dicek:number, lunas:number, kedaluwarsa:number}>}
+   */
+  async function pollTopupOnce() {
+    const nowS = util.now();
+    const hasil = { dicek: 0, lunas: 0, kedaluwarsa: 0 };
+    // QR pending lewat TTL -> kedaluwarsa (kredit tidak mungkin lagi)
+    const basi = db.all(
+      `SELECT id, order_id FROM topup_orders
+        WHERE status = 'pending' AND paid_at = 0 AND created_at < ?`,
+      nowS - cfg.topupOrderTtlSec
+    );
+    for (const o of basi) {
+      db.run(`UPDATE topup_orders SET status = 'kedaluwarsa' WHERE id = ?`, o.id);
+      db.run('DELETE FROM settings WHERE key = ?', 'qr:' + o.order_id);
+      hasil.kedaluwarsa++;
+    }
+    // order aktif -> cek ke WangPay
+    const aktif = db.all(
+      `SELECT * FROM topup_orders
+        WHERE status IN ('pending','menunggu_konfirmasi') AND paid_at = 0
+          AND qris_ref != '' AND created_at >= ?`,
+      nowS - cfg.topupOrderTtlSec
+    );
+    for (const o of aktif) {
+      hasil.dicek++;
+      try {
+        const s = await wangpay.cekStatus(o.qris_ref);
+        if (s !== o.status) db.run('UPDATE topup_orders SET status = ? WHERE id = ?', s, o.id);
+        if (s === 'lunas' && !o.paid_at) {
+          lunasiOrder(db, o.id);
+          hasil.lunas++;
+        }
+      } catch (e) {
+        console.error('[poll-topup] gagal cek', o.order_id + ':', e.message);
+      }
+    }
+    return hasil;
+  }
+  deps.pollTopup = pollTopupOnce;
 
   // ---------- token API ----------
   r.get('/token', auth.requireLogin, wrap((req, res) => {

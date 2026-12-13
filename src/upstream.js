@@ -3,6 +3,9 @@
  * Kanal upstream: pemilihan + penerusan request (stream & non-stream).
  * Nama penyedia TIDAK PERNAH muncul di respons publik (white-label mutlak).
  */
+// VPS ini dikenal rawan hang pada koneksi IPv6 ke upstream (Cloudflare) —
+// paksa resolusi IPv4 dulu sebelum fetch dipakai.
+try { require('dns').setDefaultResultOrder('ipv4first'); } catch (_) {}
 const cfg = require('./config');
 const { publicError } = require('./util');
 
@@ -13,8 +16,12 @@ function chatUrl(baseUrl) {
   return b + '/v1/chat/completions';
 }
 
-/** pilih kanal aktif yang melayani model (prioritas lalu bobot acak) */
-function pilihKanal(db, modelName) {
+/**
+ * Daftar kanal aktif yang melayani model, terurut untuk FAILOVER:
+ * prioritas tertinggi dulu; sesama prioritas diacak (beban tetap terbagi).
+ * @returns {Array} kandidat kanal (kosong bila tak ada)
+ */
+function daftarKanal(db, modelName) {
   const kanals = db.all(
     `SELECT * FROM channels WHERE status = 'active' ORDER BY priority DESC, id ASC`
   );
@@ -24,16 +31,27 @@ function pilihKanal(db, modelName) {
     try { models = JSON.parse(k.models || '[]'); } catch (_) {}
     if (models.includes(modelName)) cocok.push(k);
   }
-  if (!cocok.length) return null;
-  // bobot: kumpulkan prioritas tertinggi dulu
-  const top = cocok.filter((c) => c.priority === cocok[0].priority);
-  const totalWeight = top.reduce((s, c) => s + (c.weight || 1), 0);
-  let r = Math.random() * (totalWeight || 1);
-  for (const c of top) {
-    r -= (c.weight || 1);
-    if (r <= 0) return c;
+  // kelompokkan per prioritas, acak dalam kelompok
+  const hasil = [];
+  let i = 0;
+  while (i < cocok.length) {
+    let j = i;
+    while (j < cocok.length && cocok[j].priority === cocok[i].priority) j++;
+    const grup = cocok.slice(i, j);
+    for (let x = grup.length - 1; x > 0; x--) {
+      const y = Math.floor(Math.random() * (x + 1));
+      [grup[x], grup[y]] = [grup[y], grup[x]];
+    }
+    hasil.push(...grup);
+    i = j;
   }
-  return top[top.length - 1];
+  return hasil;
+}
+
+/** pilih satu kanal (kompatibilitas lama) */
+function pilihKanal(db, modelName) {
+  const list = daftarKanal(db, modelName);
+  return list.length ? list[0] : null;
 }
 
 function mappingUntuk(kanal, modelName) {
@@ -55,18 +73,38 @@ function headerUpstream(kanal) {
 }
 
 /**
- * Teruskan request ke upstream.
+ * Teruskan request ke upstream DENGAN FAILOVER: kanal prioritas tinggi dicoba
+ * lebih dulu; gagal jaringan/5xx/429 -> pindah kanal berikutnya. 4xx = request
+ * bermasalah, langsung lempar (tak dicoba ulang ke kanal lain).
  * @param {object} opts { db, model, body, stream }
  * @returns {Promise<{status:number, json?:object, upstream?:Response}>}
  */
 async function teruskan(db, { model, body, stream }) {
-  const kanal = pilihKanal(db, model.name);
-  if (!kanal) {
+  const kandidat = daftarKanal(db, model.name);
+  if (!kandidat.length) {
     throw publicError(`Model ${model.name} sedang tidak tersedia. Coba lagi nanti.`);
   }
-  const namaUpstream = mappingUntuk(kanal, model.name);
-  const payload = { ...body, model: namaUpstream };
+  const payloadDasar = { ...body };
+  if (stream) {
+    // minta usage di akhir stream — billing memakai token asli, bukan tebakan
+    payloadDasar.stream_options = { ...(body.stream_options || {}), include_usage: true };
+  }
+  let galatTerakhir = null;
+  for (const kanal of kandidat) {
+    try {
+      return await cobaKanal(kanal, model, payloadDasar, stream);
+    } catch (e) {
+      galatTerakhir = e;
+      if (!e.retryable) throw e;
+      console.error(`[upstream] kanal ${kanal.name || kanal.id} gagal, mencoba kanal berikutnya...`);
+    }
+  }
+  throw galatTerakhir
+    || publicError(`Model ${model.name} sedang mengalami gangguan. Coba lagi nanti.`);
+}
 
+async function cobaKanal(kanal, model, payloadDasar, stream) {
+  const payload = { ...payloadDasar, model: mappingUntuk(kanal, model.name) };
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), cfg.upstreamTimeoutMs);
   let res;
@@ -79,12 +117,16 @@ async function teruskan(db, { model, body, stream }) {
     });
   } catch (e) {
     clearTimeout(timer);
-    // pesan generik tanpa identitas penyedia
-    throw publicError(`Model ${model.name} sedang mengalami gangguan. Coba lagi nanti.`);
+    // pesan generik tanpa identitas penyedia; jaringan gagal = bisa dicoba ulang
+    const err = publicError(`Model ${model.name} sedang mengalami gangguan. Coba lagi nanti.`);
+    err.status = 502;
+    err.retryable = true;
+    throw err;
   }
+  // timeout hanya membatasi waktu s/d header; stream panjang TIDAK dipotong
+  clearTimeout(timer);
 
   if (!res.ok) {
-    clearTimeout(timer);
     let detail = '';
     try { detail = (await res.text()).slice(0, 500); } catch (_) {}
     console.error(`[upstream] ${model.name} -> HTTP ${res.status}:`, detail);
@@ -96,15 +138,15 @@ async function teruskan(db, { model, body, stream }) {
     );
     err.upstreamStatus = res.status;
     err.status = res.status === 429 ? 503 : 502; // gangguan penyedia = server_error, bukan kesalahan klien
+    err.retryable = res.status === 429 || res.status >= 500;
     throw err;
   }
 
   if (!stream) {
-    clearTimeout(timer);
     const json = await res.json();
     return { status: res.status, json, kanal };
   }
   return { status: res.status, upstream: res, kanal, timer };
 }
 
-module.exports = { pilihKanal, teruskan, chatUrl, mappingUntuk };
+module.exports = { pilihKanal, daftarKanal, teruskan, chatUrl, mappingUntuk };

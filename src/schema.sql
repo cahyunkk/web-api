@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS users (
   inviter_id      INTEGER NOT NULL DEFAULT 0,
   aff_code        TEXT NOT NULL DEFAULT '',
   -- akun khusus dipertahankan dari sistem lama
-  is_special      INTEGER NOT NULL DEFAULT 0,   -- 1 = akun layanan/uji/khusus (tidak ikut dua saldo)
+  is_special      INTEGER NOT NULL DEFAULT 0,   -- 1 = akun khusus (layanan/uji). YANG BEBAS SALDO hanya
+                                                -- akun layanan (lihat config.serviceAccounts) — uji/gratis tetap dipotong
   special_note    TEXT NOT NULL DEFAULT '',     -- keterangan: wangpay, bansos, nopal-gratis, dsb.
   group_name      TEXT NOT NULL DEFAULT 'default', -- grup (mis. coa-nopal untuk model khusus)
   -- kategori diskon khusus (mis. seller diskon 35%) : 1.0 = normal
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS models (
   billing           TEXT NOT NULL DEFAULT 'token', -- token | flat (per request) | gambar (flat)
   price_ratio       REAL NOT NULL DEFAULT 0,     -- rasio harga (dari DB panel)
   completion_ratio  REAL NOT NULL DEFAULT 1,
+  cache_ratio       REAL NOT NULL DEFAULT 1,     -- rasio token cache (CacheRatio panel)
   price_flat        INTEGER NOT NULL DEFAULT 0,  -- harga flat per request, dalam UNIT
   enabled           INTEGER NOT NULL DEFAULT 1,
   is_public         INTEGER NOT NULL DEFAULT 1,  -- 0 = khusus (mis. grup coa-nopal), tidak tampil di katalog publik
@@ -145,3 +147,17 @@ CREATE INDEX IF NOT EXISTS idx_orders_user ON topup_orders(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_aff ON users(aff_code);
 CREATE INDEX IF NOT EXISTS idx_users_inviter ON users(inviter_id);
+-- anti akun kembar: Wang == wang (SQLite UNIQUE biasa peka-huruf)
+CREATE UNIQUE INDEX IF NOT EXISTS ux_users_username_ci ON users(lower(username));
+-- satu nomor WA = satu akun (bagian kosong dikecualikan)
+CREATE UNIQUE INDEX IF NOT EXISTS ux_users_wa_bind ON users(wa_bind) WHERE wa_bind != '';
+
+-- jejak audit perubahan penting (saldo admin, order lunas, notice)
+CREATE TABLE IF NOT EXISTS audit_log (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  at              INTEGER NOT NULL DEFAULT 0,
+  actor           TEXT NOT NULL DEFAULT '',     -- username pelaku
+  action          TEXT NOT NULL,                -- saldo.tambah | saldo.kurang | order.lunas | notice.set ...
+  detail          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);

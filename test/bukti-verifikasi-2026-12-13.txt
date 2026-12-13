@@ -1,15 +1,15 @@
 VERIFIKASI PASCA-MIGRASI
   DB baru     : tmp-uji/wanghost.db
-  panel lama  : tmp-lama/one-api.db
-  data.json   : tmp-lama/data.json
-  kategori    : tmp-lama/kategori.json
+  panel lama  : tmp-uji/lama/one-api.db
+  data.json   : tmp-uji/lama/data.json
+  kategori    : tmp-uji/lama/kategori.json
 
 == 1. ANGKA SEBELUM (dry-run migrasi, read-only) ==
   LULUS  dry-run menghasilkan tabel saldo — 30 akun
-  LULUS  dry-run: total gabungan SAMA (lulus) — Total gabungan sebelum=47317785 sesudah=47317785 -> SAMA
+  LULUS  dry-run: total gabungan SAMA (lulus) — Total gabungan sebelum=47970341 sesudah=47970341 -> SAMA
 == 2. DB BARU vs ANGKA SEBELUM ==
   LULUS  saldo aktual DB == sebelum (30/30)
-  LULUS  total gabungan aktual == sebelum — murmer 46681204 vs 46681204, hype 636581 vs 636581
+  LULUS  total gabungan aktual == sebelum — murmer 47333760 vs 47333760, hype 636581 vs 636581
 == 3. PASSWORD (hash identik — login lama tetap berlaku) ==
   LULUS  hash password identik 1:1 — 30/30
 == 4. TOKEN ==
@@ -35,7 +35,7 @@ VERIFIKASI PASCA-MIGRASI
   LULUS  batas key lama = 2026-12-18 16:30 WITA — 2026-12-18T08:30:00Z = 1797582600 (target 1797582600)
 == 9. SANITASI ==
   LULUS  DB baru ada
-  LULUS  DB baru terisi (bukan kosong) — 180224 byte
+  LULUS  DB baru terisi (bukan kosong) — 196608 byte
 
 RINGKASAN VERIFIKASI: 23 lulus, 0 gagal
 SEMUA LULUS — bukti migrasi lengkap. Lanjutkan ke cutover bila sudah siap.

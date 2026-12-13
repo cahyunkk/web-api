@@ -13,6 +13,28 @@ function rateLimit(key, max, windowSec) {
   attempts.set(key, arr);
   return true;
 }
+/** cek saja (tanpa mencatat) — dipakai login supaya percobaan SUKSES tidak dihitung */
+function rateLimitCek(key, max, windowSec) {
+  const t = now();
+  const arr = (attempts.get(key) || []).filter((x) => t - x < windowSec);
+  attempts.set(key, arr);
+  return arr.length < max;
+}
+/** catat satu percobaan GAGAL */
+function rateLimitCatat(key) {
+  const arr = attempts.get(key) || [];
+  arr.push(now());
+  attempts.set(key, arr);
+}
+/** hapus jejak (login berhasil -> IP/NAT bersama tidak terkunci) */
+function rateLimitReset(key) {
+  attempts.delete(key);
+}
+/** kunci rate-limit berbasis IP request */
+function kunciIp(req, key) {
+  const ip = req.ip || (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || 'unknown';
+  return `${key}:${ip}`;
+}
 
 // --- Turnstile (Cloudflare) ---
 async function verifyTurnstile(token, ip) {
@@ -98,7 +120,13 @@ function clearSessionCookie(res) {
 
 function requireLogin(req, res, next) {
   if (!req.user) {
-    if (req.path.startsWith('/api/') || req.headers.accept || req.headers['x-requested-with']) {
+    // browser (Accept: text/html) -> redirect ke halaman masuk;
+    // klien API (Accept: application/json) -> 401 JSON.
+    const accept = String(req.headers.accept || '');
+    const wantsJson = req.path.startsWith('/api/')
+      || req.headers['x-requested-with']
+      || (accept.includes('application/json') && !accept.includes('text/html'));
+    if (wantsJson) {
       return res.status(401).json({ error: 'Silakan masuk terlebih dahulu.' });
     }
     return res.redirect('/masuk?next=' + encodeURIComponent(req.originalUrl));
@@ -113,16 +141,33 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-/** proteksi login setara Turnstile: honeypot + rate-limit */
-function guardForm(req, { key, max = 8, windowSec = 900 }) {
-  const ip = req.ip || (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || 'unknown';
+/**
+ * Proteksi form: honeypot + rate-limit.
+ * - hit:true (default) mencatat SETIAP percobaan (daftar: anti mass-register).
+ * - hit:false hanya MENCEK — pencatatan dilakukan route setelah gagal
+ *   (login: percobaan sukses tidak menghitung; lihat catatGagalLogin).
+ */
+function guardForm(req, { key, max = 8, windowSec = 900, hit = true }) {
+  const k = kunciIp(req, key);
   if (req.body && req.body.website && String(req.body.website).trim() !== '') {
     return { ok: false, reason: 'Permintaan ditolak.' };
   }
-  if (!rateLimit(`${key}:${ip}`, max, windowSec)) {
+  if (hit) {
+    if (!rateLimit(k, max, windowSec)) {
+      return { ok: false, reason: 'Terlalu banyak percobaan. Coba lagi beberapa menit.' };
+    }
+  } else if (!rateLimitCek(k, max, windowSec)) {
     return { ok: false, reason: 'Terlalu banyak percobaan. Coba lagi beberapa menit.' };
   }
-  return { ok: true };
+  return { ok: true, key: k };
+}
+/** catat satu login/daftar GAGAL */
+function catatGagal(req, key) {
+  rateLimitCatat(kunciIp(req, key));
+}
+/** panggil saat login/daftar berhasil -> reset hitungan IP tsb */
+function resetGagal(req, key) {
+  rateLimitReset(kunciIp(req, key));
 }
 
 // --- flash (pesan sekali-tampil setelah redirect; disimpan di cookie) ---
@@ -154,5 +199,6 @@ module.exports = {
   verifyTurnstile, createSession, getSession, destroySession,
   sessionMiddleware, setSessionCookie, clearSessionCookie,
   requireLogin, requireAdmin, guardForm, rateLimit,
+  catatGagal, resetGagal,
   setFlash, getFlash,
 };

@@ -15,6 +15,14 @@ function router(deps) {
   // flash berbasis cookie (lihat auth.js) — req.sessionFlash tidak selamat dari redirect
   const { getFlash, setFlash } = auth;
 
+  // jejak audit permanen di DB (bukan hanya console) — jalur uang
+  const audit = (req, action, detail) => {
+    try {
+      db.run('INSERT INTO audit_log (at, actor, action, detail) VALUES (?,?,?,?)',
+        util.now(), (req.user && req.user.username) || '?', action, String(detail || '').slice(0, 500));
+    } catch (e) { console.error('[audit]', e.message); }
+  };
+
   // ---------- pembeli & saldo ----------
   r.get('/pembeli', wrap((req, res) => {
     const q = String(req.query.q || '').trim();
@@ -50,6 +58,8 @@ function router(deps) {
     } else {
       billing.tambahSaldo(db, u.id, kategori, unit);
     }
+    audit(req, op === 'kurang' ? 'saldo.kurang' : 'saldo.tambah',
+      `${u.username} ${kategori} ${util.fmtRp(nominal)} (${unit} unit)`);
     console.log(`[admin] ${req.user.username} ${op} saldo ${kategori} ${util.fmtRp(nominal)} untuk ${u.username}`);
     setFlash(req, 'ok', `Saldo ${kategori} ${u.username} ${op === 'kurang' ? 'dikurangi' : 'ditambah'} ${util.fmtRp(nominal)}.`);
     res.redirect('/admin/pembeli?q=' + encodeURIComponent(u.username));
@@ -193,6 +203,7 @@ function router(deps) {
     if (!o) { setFlash(req, 'bad', 'Order tidak ditemukan.'); return res.redirect('/admin/order'); }
     if (o.status === 'lunas') { setFlash(req, 'bad', 'Order sudah lunas.'); return res.redirect('/admin/order'); }
     deps.lunasiOrder(db, o.id);
+    audit(req, 'order.lunas', `${o.order_id} ${o.category} ${util.fmtRp(o.nominal_rupiah)}`);
     console.log(`[admin] ${req.user.username} tandai lunas order ${o.order_id} (${o.category}, ${util.fmtRp(o.nominal_rupiah)})`);
     setFlash(req, 'ok', `Order ${o.order_id} lunas — saldo ${o.category} dikredit.`);
     res.redirect('/admin/order');
@@ -202,6 +213,7 @@ function router(deps) {
     const o = db.get('SELECT * FROM topup_orders WHERE order_id = ?', req.params.orderId);
     if (o && o.status !== 'lunas') {
       db.run("UPDATE topup_orders SET status = 'gagal' WHERE id = ?", o.id);
+      audit(req, 'order.gagal', o.order_id);
       console.log(`[admin] ${req.user.username} gagalkan order ${o.order_id}`);
       setFlash(req, 'ok', `Order ${o.order_id} digagalkan.`);
     }
@@ -218,6 +230,7 @@ function router(deps) {
     const body = String(req.body.body || '').slice(0, 1000);
     db.run('UPDATE notices SET active = 0 WHERE active = 1');
     db.run('INSERT INTO notices (body, active, updated_at) VALUES (?, 1, ?)', body, util.now());
+    audit(req, 'notice.set', `${body.length} karakter`);
     console.log(`[admin] ${req.user.username} perbarui notice (${body.length} karakter)`);
     setFlash(req, 'ok', 'Notice diperbarui.');
     res.redirect('/admin/notice');
