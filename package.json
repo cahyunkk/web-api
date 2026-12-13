@@ -1,0 +1,25 @@
+{
+  "name": "wanghost-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WANGHOST - website pembeli + relay API dua saldo (murmer/hype)",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "survey": "node scripts/survey-old.js",
+    "migrate": "node scripts/migrate.js",
+    "verify": "node scripts/verify.js",
+    "test": "node test/run-tests.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.10.0"
+  }
+}

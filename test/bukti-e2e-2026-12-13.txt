@@ -1,0 +1,148 @@
+
+> wanghost-web@1.0.0 test
+> node test/run-tests.js
+
+(node:3589) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+[admin] wang tambah saldo hype Rp5.000 untuk pembeli02
+[admin] wang perbarui notice (40 karakter)
+[internal] redeem REDE**** oleh pembeli02 -> hype 31250 unit
+[upstream] wh-gk-010 -> HTTP 502: {"error":{"message":"insufficient provider balance at upstream-provider-name"}}
+
+== 1. MIGRASI (fixture sistem lama -> DB baru) ==
+  LULUS  fixture dibuat (22 pembeli, 130 model)
+  LULUS  survey berjalan
+  LULUS  survey tidak mencetak token penuh
+  LULUS  survey tidak mencetak hash password
+  LULUS  survey mencakup saldo per akun
+  LULUS  migrasi sukses
+  LULUS  saldo sebelum == sesudah (total)
+  LULUS  30/30 akun cocok
+  LULUS  hash password identik
+  LULUS  katalog 50 murmer / 80 hype
+  LULUS  token pendamping=22, legacy=22
+  LULUS  akun khusus dipertahankan
+
+== 2. SERVER UJI + MOCK UPSTREAM ==
+  LULUS  mock upstream hidup :3098
+  LULUS  server uji hidup :3123
+
+== 3. RELAY /v1/models ==
+  LULUS  token pendamping: 130 model — dapat 130
+  LULUS  model semuanya wh-*
+  LULUS  key lama: 50 model murmer saja — dapat 50
+  LULUS  key lama tidak melihat hype
+
+== 4. CHAT NON-STREAM + BILLING ==
+  LULUS  chat murmer 200 — status 200
+  LULUS  respons model tetap wh-nut-003 (bukan nama upstream) — wh-nut-003
+  LULUS  ada usage token
+  LULUS  potongan hanya dari saldo murmer
+  LULUS  saldo murmer berkurang sesuai log — delta=28 log=28
+  LULUS  biaya = rumus harga model — log=28 harap=28
+  LULUS  log tercatat per request
+  LULUS  halaman harga memuat model & kategori
+  LULUS  chat hype 200 — status 200
+  LULUS  chat hype memotong saldo hype
+  LULUS  saldo murmer tak tersentuh oleh hype
+
+== 6. PENOLAKAN SALDO HABIS (BERKATEGORI) ==
+  LULUS  murmer habis -> ditolak — status 400
+  LULUS  pesan menyebut kategori murmer — Saldo murmer Anda habis. Silakan top up kategori murmer untuk melanjutkan.
+  LULUS  hype pembeli03 tidak berubah
+  LULUS  hype tetap jalan walau murmer habis — status 200
+
+== 7. KEY LAMA (TRANSISI) ==
+  LULUS  key lama bisa chat murmer — status 200
+  LULUS  key lama DITOLAK untuk hype — status 403
+  LULUS  key lama kedaluwarsa 2026-12-18T16:30+08:00 — 2026-12-18T08:30:00.000Z
+  LULUS  key lewat waktu -> mati — status 400
+
+== 8. STREAMING SSE + TOOL_CALLS ==
+  LULUS  stream 200 + text/event-stream
+  LULUS  SSE memuat data: [DONE]
+  LULUS  SSE chunk model wh-* (bukan upstream)
+  LULUS  SSE memuat usage
+  LULUS  stream tercatat di log + dipotong
+  LULUS  tool_calls diteruskan apa adanya
+  LULUS  tool_calls pada stream
+
+== 9. WEB: LOGIN PASSWORD LAMA + HALAMAN ==
+  LULUS  /daftar bisa dibuka saat belum login
+  LULUS  login password lama -> 302 dompet — /dompet
+  LULUS  dompet menampilkan dua saldo
+  LULUS  password salah -> ditolak
+  LULUS  semua halaman 200
+  LULUS  katalog murmer terpisah (50 baris wh-nut)
+  LULUS  katalog hype (wh-gk)
+  LULUS  halaman harga menampilkan harga per 1K
+  LULUS  white-label: tanpa kata upstream/penyedia di halaman publik — cek kosong
+
+== 10. TOP UP QRIS DRY-RUN (Rp1.000) ==
+  LULUS  order murmer dibuat
+  LULUS  total bayar = nominal + kode unik 1-99 — total=1042 kode=42
+  LULUS  QRIS tampil di halaman
+  LULUS  saldo murmer +31250 unit persis — 101196 -> 132446
+  LULUS  saldo hype TIDAK berubah saat top up murmer
+  LULUS  order lunas
+  LULUS  saldo hype +31250 unit persis — 20721 -> 51971
+  LULUS  saldo murmer TIDAK berubah saat top up hype
+
+== 10b. REFERRAL 5% ==
+  LULUS  pembeli07 ber-inviter pembeli01
+  LULUS  pengundang dapat rebate 5% kategori sama — +3125 harap=3125
+
+== 11. KELOLA TOKEN API ==
+  LULUS  token baru dibuat (sk-wh-)
+  LULUS  token baru bisa /v1/models (130)
+
+== 12. ADMIN ==
+  LULUS  admin: halaman pembeli
+  LULUS  admin tambah saldo hype +Rp5.000 = +156.250 unit — 21554 -> 177804
+  LULUS  admin: saldo murmer pembeli02 tak tersentuh — 102750
+  LULUS  admin: halaman model
+  LULUS  admin: halaman order top up
+  LULUS  admin: halaman notice
+  LULUS  notice tampil di beranda
+  LULUS  buyer DITOLAK akses admin — status 403
+
+== 13. API INTERNAL BOT (X-Internal-Key) ==
+  LULUS  /internal/saldo — {"username":"pembeli01","murmer":{"unit":135571,"rupiah":4338.27},"hype":{"unit":51971,"rupiah":1663.07},"referral":{"un
+  LULUS  /internal/pemakaian
+  LULUS  /internal/redeem kode dipakai — {"ok":true,"username":"pembeli02","kategori":"hype","unit":31250,"rupiah":1000}
+  LULUS  redeem -> saldo hype bertambah + kode terpakai
+  LULUS  redeem dobel ditolak
+  LULUS  /internal/tautkan
+  LULUS  /internal/topup per kategori (rantai bendahara) — total_murmer=3000
+  LULUS  internal tanpa kunci -> 401
+
+== 14. HARGA TAMPIL = POTONGAN LOG (3 model/kategori) ==
+  LULUS  murmer/wh-nut-003: log == rumus == delta saldo — log=28 harap=28 delta=28
+  LULUS  murmer/wh-nut-004: log == rumus == delta saldo — log=35 harap=35 delta=35
+  LULUS  murmer/wh-nut-005: log == rumus == delta saldo — log=42 harap=42 delta=42
+  LULUS  hype/wh-gk-002: log == rumus == delta saldo — log=42 harap=42 delta=42
+  LULUS  hype/wh-gk-003: log == rumus == delta saldo — log=56 harap=56 delta=56
+  LULUS  hype/wh-gk-004: log == rumus == delta saldo — log=70 harap=70 delta=70
+  LULUS  flat wh-nut-001: potong = price_flat persis — delta=10000 flat=10000
+
+== 14b. WHITE-LABEL: ERROR UPSTREAM TIDAK BOCORKAN NAMA PENYEDIA ==
+  LULUS  upstream error -> 5xx server_error (bukan bocor detail) — status 502 type=server_error
+  LULUS  type error = server_error
+  LULUS  pesan error berbahasa Indonesia generik — Model wh-gk-010 mengembalikan gangguan. Coba lagi nanti.
+  LULUS  tanpa nama penyedia di pesan error — Model wh-gk-010 mengembalikan gangguan. Coba lagi nanti.
+
+== 15. MODEL KHUSUS (coa-nopal) ==
+  LULUS  token coa-nopal hanya melihat 4 modelnya — wh-coa-a,wh-coa-b,wh-coa-c,wh-coa-d
+  LULUS  model coa TIDAK di katalog publik
+  LULUS  UNLI 10H: 17 model + plafon 500000 + kedaluwarsa sendiri — expires=2026-12-23T10:59:05.000Z
+  LULUS  UNLI /v1/models = 17 model — dapat 17
+  LULUS  UNLI ditolak di luar 17 modelnya — status 403
+
+== 16. HALAMAN HARGA (3 contoh/kategori tampil = log) ==
+  LULUS  harga murmer: 3 model contoh ada di halaman
+  LULUS  harga hype: 3 model contoh ada di halaman
+
+== 17. PROTEKSI LOGIN (RATE-LIMIT + HONEYPOT) ==
+  LULUS  rate-limit login aktif setelah 8 percobaan
+
+RINGKASAN: 100 lulus, 0 gagal

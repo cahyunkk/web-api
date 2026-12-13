@@ -1,0 +1,41 @@
+VERIFIKASI PASCA-MIGRASI
+  DB baru     : tmp-uji/wanghost.db
+  panel lama  : tmp-lama/one-api.db
+  data.json   : tmp-lama/data.json
+  kategori    : tmp-lama/kategori.json
+
+== 1. ANGKA SEBELUM (dry-run migrasi, read-only) ==
+  LULUS  dry-run menghasilkan tabel saldo — 30 akun
+  LULUS  dry-run: total gabungan SAMA (lulus) — Total gabungan sebelum=47317785 sesudah=47317785 -> SAMA
+== 2. DB BARU vs ANGKA SEBELUM ==
+  LULUS  saldo aktual DB == sebelum (30/30)
+  LULUS  total gabungan aktual == sebelum — murmer 46681204 vs 46681204, hype 636581 vs 636581
+== 3. PASSWORD (hash identik — login lama tetap berlaku) ==
+  LULUS  hash password identik 1:1 — 30/30
+== 4. TOKEN ==
+  LULUS  token pendamping == entri data.json — 22 vs 22
+  LULUS  pendamping: scope dua, tanpa kedaluwarsa, aktif — 22/22
+  LULUS  key lama: scope murmer + kedaluwarsa tepat (2026-12-18T08:30:00.000Z) — 22/22
+  LULUS  token paket: model_limits terjaga (plafon bila ada) — 2/2 (UNLI 10H: 17 model, cap=500000; coa-nopal: 4 model, cap=0)
+  LULUS  token akun khusus scope dua — 6 token
+== 5. KATALOG & HARGA ==
+  LULUS  katalog murmer 50 (wh-nut-*) — 50
+  LULUS  katalog hype 80 (wh-gk-*) — 80
+  LULUS  laporan dry-run cocok dengan DB
+  LULUS  semua model publik punya harga
+  LULUS  tanpa nama penyedia di katalog
+== 6. AKUN KHUSUS ==
+  LULUS  6 akun khusus tetap ada — 6/6
+  LULUS  akun khusus ditandai is_special
+== 7. KODE REDEEM ==
+  LULUS  redeem terigrasi (status unused/used) — 3 kode, 3 belum terpakai
+== 8. KONFIGURASI ==
+  LULUS  Rp1 = 31,25 unit (dari .env) — 31.25
+  LULUS  kanal upstream terpasang (key tidak dicetak) — 2 kanal
+  LULUS  batas key lama = 2026-12-18 16:30 WITA — 2026-12-18T08:30:00Z = 1797582600 (target 1797582600)
+== 9. SANITASI ==
+  LULUS  DB baru ada
+  LULUS  DB baru terisi (bukan kosong) — 180224 byte
+
+RINGKASAN VERIFIKASI: 23 lulus, 0 gagal
+SEMUA LULUS — bukti migrasi lengkap. Lanjutkan ke cutover bila sudah siap.
