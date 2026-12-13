@@ -39,15 +39,21 @@ function listModels(db, category, enabledOnly = true, publicOnly = true) {
 /**
  * Hitung biaya (unit) untuk satu request.
  * billing 'token'  -> (prompt * ratio + completion * ratio * completion_ratio) * diskon
+ *   prompt yang ter-cache (prompt_tokens_details.cached_tokens) ditagih
+ *   model.cache_ratio (rasio CacheRatio panel, bila dimigrasi).
  * billing 'flat'   -> price_flat * diskon  (per request; model gambar juga flat)
  */
-function computeCost(db, user, model, promptTokens, completionTokens) {
+function computeCost(db, user, model, promptTokens, completionTokens, cachedTokens = 0) {
   let cost;
   if (model.billing === 'flat') {
     cost = model.price_flat;
   } else {
-    cost = promptTokens * model.price_ratio
-      + completionTokens * model.price_ratio * (model.completion_ratio || 1);
+    const r = model.price_ratio;
+    const cached = Math.min(Math.max(0, cachedTokens || 0), promptTokens);
+    const cacheR = cached > 0 ? (model.cache_ratio || 1) : 1;
+    cost = (promptTokens - cached) * r
+      + cached * r * cacheR
+      + completionTokens * r * (model.completion_ratio || 1);
   }
   const diskon = model.category === 'hype'
     ? (user && user.diskon_hype) || 1
@@ -84,10 +90,11 @@ function potongSaldo(db, userId, kategori, biayaUnit) {
       e.code = 'SALDO_HABIS';
       throw e;
     }
-    const potong = Math.min(biayaUnit, saldo); // tidak pernah negatif
-    const baru = saldo - potong;
+    // Potong PENUH (boleh negatif = utang). Min(biaya, saldo) lama menyubsidi
+    // selisihnya ke pemilik — saldo negatif justru memblokir request berikutnya.
+    const baru = saldo - biayaUnit;
     db.run(`UPDATE users SET saldo_${kategori} = ? WHERE id = ?`, baru, userId);
-    return { ok: true, saldoBaru: baru, potong };
+    return { ok: true, saldoBaru: baru, potong: biayaUnit };
   });
 }
 

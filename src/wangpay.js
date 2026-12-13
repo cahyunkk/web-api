@@ -1,12 +1,21 @@
 'use strict';
 /**
- * Klien WangPay (sistem QRIS lama di port 3010).
- * Kontrak API DISESUAIKAN DENGAN DOKUMEN RESMI — semua path bisa diatur di .env.
- * Mode dry-run (WANGPAY_DRY_RUN=1) menghasilkan QRIS palsu untuk uji tanpa bayar.
+ * Klien WangPay (sistem QRIS di server yang sama).
+ *
+ * KONTRAK (dari tinjauan Aruna 13 Des 2026 — VERIFIKASI AKHIR menyusul saat
+ * dokumentasi / server.mjs WangPay tersedia):
+ *   - create : POST /pay/admin/orders/create  (path bisa di-override .env)
+ *   - status : GET  /pay/admin/orders/<ref>   (endpoint admin WangPay)
+ *   - amount yang dikirim = NOMINAL BERSIH. WangPay yang menambahkan kode unik
+ *     1–99 sendiri; total QR & kode unik diambil dari RESPONS WangPay.
+ *   - kredit saldo tetap memakai nominal bersih (kode unik tak pernah dikredit).
+ *
+ * Mode dry-run (WANGPAY_DRY_RUN=1, default MATI) menghasilkan QRIS palsu untuk
+ * uji tanpa bayar — mensimulasikan perilaku WangPay (kode unik dari "WangPay").
  *
  * Alur top up:
- *   1. buatOrder  -> dapat qris payload + ref
- *   2. (GoBiz auto-settle; order > batas manual antre konfirmasi di WangPay)
+ *   1. buatOrder  -> dapat qris payload + ref + total + kode unik (dari WangPay)
+ *   2. (GoBiz auto-settle; order besar antre konfirmasi di WangPay)
  *   3. cekStatus  -> 'lunas' | 'menunggu_konfirmasi' | 'pending' | 'gagal'
  *   4. saat lunas -> kredit saldo kategori + rebate referral
  */
@@ -37,27 +46,29 @@ async function panggil(pathname, { method = 'POST', body } = {}) {
 }
 
 /**
- * Buat order QRIS.
- * @param {object} o { nominalRupiah, kodeUnik, kategori, username, orderId }
- * @returns {Promise<{ref:string, qrPayload:string, totalRupiah:number, manual:boolean}>}
+ * Buat order QRIS — kirim NOMINAL BERSIH, terima total + kode unik dari WangPay.
+ * @param {object} o { nominalRupiah, kategori, username, orderId }
+ * @returns {Promise<{ref:string, qrPayload:string, totalRupiah:number,
+ *   kodeUnik:number, manual:boolean, dryRun?:boolean}>}
  */
-async function buatOrder({ nominalRupiah, kodeUnik, kategori, username, orderId }) {
+async function buatOrder({ nominalRupiah, kategori, username, orderId }) {
   if (cfg.wangpay.dryRun) {
-    // QRIS uji: payload fake tapi format plausible
+    // simulasi WangPay: kode unik 1–99 DITAMBAHKAN di sini (bukan di pengirim)
+    const kodeUnik = 1 + Math.floor(Math.random() * 99);
+    const total = nominalRupiah + kodeUnik;
     return {
       ref: 'dry-' + orderId,
-      qrPayload: `00020101021226670016ID.CO.QRIS.WWW011893600914212345670210WANGHOST0303UMI51440014ID.CO.QRIS.WWW0215ID10200123456780303UMI5204581253033605802ID5909WANGHOST6007JAKARTA61051211062070703A016304ABCD${orderId.slice(-6)}`,
-      totalRupiah: nominalRupiah + kodeUnik,
-      manual: nominalRupiah + kodeUnik > cfg.topupManualLimitRupiah,
+      qrPayload: `00020101021226670016ID.CO.QRIS.WWW011893600914212345670210WANGHOST0303UMI51440014ID.CO.QRIS.WWW0215ID10200123456780303UMI5204581253033605802ID5909WANGHOST6007JAKARTA61051211062070703A016304ABCD${String(orderId).slice(-6)}`,
+      totalRupiah: total,
+      kodeUnik,
+      manual: total > cfg.topupManualLimitRupiah,
       dryRun: true,
     };
   }
   const data = await panggil(cfg.wangpay.createOrderPath, {
     method: 'POST',
     body: {
-      amount: nominalRupiah + kodeUnik, // pembeli membayar nominal + kode unik
-      unique_code: kodeUnik,
-      // metadata pemakaian sistem baru
+      amount: nominalRupiah, // NOMINAL BERSIH — WangPay menambah kode uniknya sendiri
       remark: `wanghost:${kategori}:${username}:${orderId}`,
       order_id: orderId,
       external_id: orderId,
@@ -68,8 +79,16 @@ async function buatOrder({ nominalRupiah, kodeUnik, kategori, username, orderId 
   if (!ref || !qrPayload) {
     throw new WangPayError('Respons WangPay tidak memuat ref/QRIS: ' + JSON.stringify(data).slice(0, 200));
   }
-  const manual = (data.manual || data.needs_confirmation || (nominalRupiah + kodeUnik > cfg.topupManualLimitRupiah));
-  return { ref, qrPayload, totalRupiah: nominalRupiah + kodeUnik, manual: Boolean(manual) };
+  // total & kode unik dari respons WangPay (fallback: hitung dari nominal)
+  const kodeUnikRes = Number(data.unique_code ?? data.kode_unik ?? data.unique ?? NaN);
+  const totalRes = Number(data.total ?? data.total_amount ?? data.grand_total ?? NaN);
+  let kodeUnik = Number.isFinite(kodeUnikRes) ? kodeUnikRes : 0;
+  let totalRupiah = Number.isFinite(totalRes) ? totalRes : 0;
+  if (!totalRupiah) totalRupiah = nominalRupiah + kodeUnik;
+  if (!kodeUnik && totalRupiah > nominalRupiah) kodeUnik = totalRupiah - nominalRupiah;
+  const manual = Boolean(data.manual || data.needs_confirmation
+    || totalRupiah > cfg.topupManualLimitRupiah);
+  return { ref, qrPayload, totalRupiah, kodeUnik, manual };
 }
 
 /**
@@ -78,8 +97,7 @@ async function buatOrder({ nominalRupiah, kodeUnik, kategori, username, orderId 
  */
 async function cekStatus(ref) {
   if (cfg.wangpay.dryRun) {
-    if (String(ref).startsWith('dry-')) return 'pending';
-    return 'pending';
+    return 'pending'; // dibayar lewat bayarDryRun() hanya untuk uji
   }
   const data = await panggil(`${cfg.wangpay.orderStatusPath}/${encodeURIComponent(ref)}`, { method: 'GET' });
   const s = String(data.status || data.state || '').toLowerCase();

@@ -39,7 +39,7 @@ katalog, saldo, top up QRIS, dan penagihan per request.
 ```bash
 cp .env.example .env        # isi semua nilai — jangan pernah commit .env
 npm install
-npm start                   # port sesuai PORT (default 3100)
+npm start                   # port sesuai PORT (default 3020 — di belakang nginx)
 ```
 
 Konversi baku: **Rp1 = 31,25 unit** (`UNITS_PER_RUPIAH=31.25`).
@@ -77,7 +77,7 @@ npm test         # suite E2E: fixture sistem lama -> migrasi -> relay/billing/we
 
 Bukti terakhir:
 
-- `test/bukti-e2e-2026-12-13.txt` — 100 lulus, 0 gagal
+- `test/bukti-e2e-2026-12-13.txt` — 120 lulus, 0 gagal
 - `test/bukti-verifikasi-2026-12-13.txt` — 23 lulus, 0 gagal (verifikasi migrasi)
 
 ## Struktur
@@ -112,9 +112,26 @@ test/
 
 - White-label ketat: permukaan publik hanya menyebut *murmer*, *hype*, nama `wh-*`.
   Error upstream diterjemahkan ke pesan generik berbahasa Indonesia (`502/503 server_error`).
-- Tanpa Turnstile (`TURNSTILE_SECRET_KEY` kosong) aplikasi otomatis memakai
-  honeypot + rate-limit login (8 percobaan / 15 menit / IP).
-- WangPay: tanpa kredensial aplikasi berjalan dalam mode **dry-run** (QRIS dummy,
-  status bisa dibayar manual untuk pengujian).
+- **Turnstile wajib di produksi**: dengan `NODE_ENV=production` aplikasi menolak
+  start bila `TURNSTILE_SECRET_KEY` kosong. Di luar produksi (uji) dipakai
+  honeypot + rate-limit login (8 gagal / 15 menit / IP — hanya percobaan GAGAL
+  yang dihitung, sukses mereset).
+- **WangPay**: `WANGPAY_DRY_RUN` default **mati** (`0`) — isi `1` hanya untuk uji
+  lokal (QRIS dummy). Path API mengikuti kontrak Aruna (`/pay/admin/orders/create`,
+  status via `/pay/admin/orders/<ref>`); verifikasi akhir saat dokumentasi
+  `server.mjs` WangPay tersedia. Kredit memakai **nominal bersih** — kode unik
+  1–99 dari WangPay tidak pernah dikredit.
+- **Top up**: order dibuat via POST (refresh halaman tidak menggandakan order);
+  poller latar (45 dtk) melunasi order walau tab ditutup; QR kedaluwarsa 30 menit.
+- **Relay**: estimasi biaya (max_tokens disuntik 4096, batas 32768) dihitung
+  sebelum request — saldo tidak mampu = ditolak dengan menyebut kategori;
+  kanal upstream otomatis failover (urut prioritas) bila mati/error jaringan;
+  stream selalu menyertakan `usage` asli.
+- **Akun layanan** (`SERVICE_ACCOUNTS`, default `wang,wangpay,wangmin,bansos`)
+  tidak dipotong saldo; **akun uji** (`nopal-gratis`, `pembeliuji`) kini BERBAYAR
+  dengan saldo murmer awal `UJI_SALDO_MURMER` (default 5 jt) yang dicatat transparan
+  saat migrasi.
+- **Audit**: setiap perubahan saldo admin, pelunasan/kegagalan order, dan notice
+  tercatat di tabel `audit_log` (siapa, kapan, berapa — diperiksa langsung dari DB).
 - Rollback: arahkan nginx kembali ke sistem lama — sistem lama tidak disentuh
   selama masa transisi.

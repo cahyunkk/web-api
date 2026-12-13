@@ -20,7 +20,8 @@ function router(deps) {
   r.get('/dashboard/billing', (req, res) => {
     try {
       const { tok } = relay.resolveToken(db, relay.authToken(req));
-      res.json({ quota: 0, used_quota: tok.quota_used || 0, unlimited_quota: tok.quota_cap === 0 });
+      const sisa = tok.quota_cap > 0 ? Math.max(0, tok.quota_cap - (tok.quota_used || 0)) : 0;
+      res.json({ quota: sisa, used_quota: tok.quota_used || 0, unlimited_quota: tok.quota_cap === 0 });
     } catch (e) {
       res.status(401).json({ error: { message: 'API key tidak valid.' } });
     }

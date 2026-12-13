@@ -6,6 +6,7 @@
  * Billing memotong saldo KATEGORI model (murmer/hype), bukan saldo campuran.
  */
 const crypto = require('crypto');
+const cfg = require('./config');
 const billing = require('./billing');
 const upstream = require('./upstream');
 const { publicError, isPublicError } = require('./util');
@@ -13,7 +14,8 @@ const { publicError, isPublicError } = require('./util');
 function authToken(req) {
   const h = req.headers.authorization || '';
   if (h.startsWith('Bearer ')) return h.slice(7).trim();
-  return req.query.key || req.body?._key || '';
+  // ?key= tidak diterima lagi — API key lewat URL masuk ke log server/proxy.
+  return '';
 }
 
 /**
@@ -113,9 +115,16 @@ function usageDariJson(json) {
     return {
       prompt: json.usage.prompt_tokens,
       completion: json.usage.completion_tokens || 0,
+      cached: (json.usage.prompt_tokens_details
+        && json.usage.prompt_tokens_details.cached_tokens) || 0,
     };
   }
   return null;
+}
+
+/** akun layanan (wang/wangpay/wangmin/bansos) tidak dipotong saldo */
+function akunLayanan(user) {
+  return cfg.serviceAccounts.includes(String(user.username || '').toLowerCase());
 }
 
 // ---------- POST /v1/chat/completions ----------
@@ -123,7 +132,7 @@ async function handleChat(db, req, res) {
   const key = authToken(req);
   const { tok, user } = resolveToken(db, key);
 
-  const body = req.body || {};
+  let body = req.body || {};
   const modelName = body.model;
   if (!modelName || typeof modelName !== 'string') {
     throw publicError('Field "model" wajib diisi.');
@@ -137,10 +146,24 @@ async function handleChat(db, req, res) {
   const stream = body.stream === true;
   const requestId = crypto.randomBytes(8).toString('hex');
   const kategori = model.category;
+  const layanan = akunLayanan(user); // hanya akun layanan bebas saldo
+
+  // --- batas max_tokens: tolak permintaan di luar batas, suntik default bila absen
+  // (estimasi & pembebanan jadi terbatas nyata — bukan tebakan)
+  const maxMinta = Number(body.max_tokens);
+  if (Number.isFinite(maxMinta) && maxMinta > cfg.maxTokensLimit) {
+    throw publicError(`max_tokens melebihi batas ${cfg.maxTokensLimit}.`);
+  }
+  const maxOut = Number.isFinite(maxMinta) && maxMinta > 0
+    ? Math.floor(maxMinta)
+    : cfg.maxTokensDefault;
+  if (!Number.isFinite(maxMinta) || maxMinta <= 0) {
+    body = { ...body, max_tokens: cfg.maxTokensDefault };
+  }
 
   // tolak bila saldo kategori HABIS (saldo kategori lain tidak disentuh)
   const saldoAwal = billing.getSaldo(db, user.id, kategori);
-  if (user.is_special !== 1 && saldoAwal <= 0) {
+  if (!layanan && saldoAwal <= 0) {
     billing.catatLog(db, {
       userId: user.id, tokenId: tok.id, model: modelName, category: kategori,
       promptTokens: 0, completionTokens: 0, costUnits: 0, balanceAfter: 0,
@@ -153,37 +176,73 @@ async function handleChat(db, req, res) {
     );
   }
 
+  // --- estimasi biaya SEBELUM request: tolak bila tak mampu (jangan biarkan
+  // request mahal jalan lalu ditutupi min(biaya, saldo) — itu bocor ke pemilik)
+  const estPrompt = estimasiToken(body);
+  const estBiaya = billing.computeCost(db, user, model, estPrompt, maxOut);
+  if (!layanan && estBiaya > saldoAwal) {
+    billing.catatLog(db, {
+      userId: user.id, tokenId: tok.id, model: modelName, category: kategori,
+      promptTokens: estPrompt, completionTokens: maxOut, costUnits: 0,
+      balanceAfter: saldoAwal, isStream: stream, status: 'tolak',
+      message: 'estimasi biaya > saldo', requestId,
+    });
+    const fmt = (u) => 'Rp' + Math.round(u / cfg.unitsPerRupiah).toLocaleString('id-ID');
+    throw publicError(
+      `Saldo ${kategori} tidak cukup untuk permintaan ini. `
+      + `Perkiraan biaya ${fmt(estBiaya)}, saldo ${fmt(saldoAwal)}. `
+      + `Silakan top up kategori ${kategori} atau kurangi max_tokens.`
+    );
+  }
+  // plafon token paket: sisa harus menutup estimasi
+  if (tok.quota_cap > 0) {
+    const sisa = tok.quota_cap - tok.quota_used;
+    if (estBiaya > sisa) {
+      const e = publicError('Sisa plafon token ini tidak cukup untuk permintaan ini.');
+      e.status = 403;
+      throw e;
+    }
+  }
+
   const hasil = await upstream.teruskan(db, { model, body, stream });
   db.run('UPDATE tokens SET last_used_at = ? WHERE id = ?', Math.floor(Date.now() / 1000), tok.id);
 
   if (!stream) {
-    return selesaikanNonStream(db, { tok, user, model, requestId, body, hasil, res });
+    return selesaikanNonStream(db, { tok, user, model, requestId, body, hasil, res, layanan });
   }
-  return selesaikanStream(db, { tok, user, model, requestId, body, hasil, res });
+  return selesaikanStream(db, { tok, user, model, requestId, body, hasil, res, layanan });
 }
 
 async function selesaikanNonStream(db, ctx) {
-  const { tok, user, model, requestId, body, hasil, res } = ctx;
+  const { tok, user, model, requestId, body, hasil, res, layanan } = ctx;
   const json = hasil.json;
 
-  // hitung usage dari respons upstream
+  // hitung usage dari respons upstream; bila tidak ada, estimasi dari teks
   let usage = usageDariJson(json);
   let estimasi = false;
   if (!usage) {
-    usage = { prompt: estimasiToken(body), completion: 0 };
+    const konten = JSON.stringify(
+      (json && json.choices && json.choices[0] && json.choices[0].message
+        && json.choices[0].message.content) || ''
+    );
+    usage = {
+      prompt: estimasiToken(body),
+      completion: Math.ceil(konten.length / 4),
+      cached: 0,
+    };
     estimasi = true;
   }
 
   // putuskan identitas model tetap wh-* (white-label)
   if (json && typeof json === 'object') json.model = model.name;
 
-  const biaya = billing.computeCost(db, user, model, usage.prompt, usage.completion);
+  const biaya = billing.computeCost(db, user, model, usage.prompt, usage.completion, usage.cached);
   let balanceAfter = billing.getSaldo(db, user.id, model.category);
   let status = 'ok';
   let message = estimasi ? 'usage diestimasi' : '';
 
   try {
-    if (user.is_special !== 1 && biaya > 0) {
+    if (!layanan && biaya > 0) {
       const r = billing.potongSaldo(db, user.id, model.category, biaya);
       balanceAfter = r.saldoBaru;
     }
@@ -213,7 +272,7 @@ async function selesaikanNonStream(db, ctx) {
 }
 
 async function selesaikanStream(db, ctx) {
-  const { tok, user, model, requestId, body, hasil, res } = ctx;
+  const { tok, user, model, requestId, body, hasil, res, layanan } = ctx;
   const { upstream: upRes, timer } = hasil;
 
   res.status(200);
@@ -263,15 +322,19 @@ async function selesaikanStream(db, ctx) {
 
   // billing setelah stream selesai
   if (!usage) {
-    usage = { prompt: estimasiToken(body), completion: Math.max(1, Math.ceil(teksTerakumulasi.length / 4)) };
+    usage = {
+      prompt: estimasiToken(body),
+      completion: Math.max(1, Math.ceil(teksTerakumulasi.length / 4)),
+      cached: 0,
+    };
   }
-  const biaya = billing.computeCost(db, user, model, usage.prompt, usage.completion);
+  const biaya = billing.computeCost(db, user, model, usage.prompt, usage.completion, usage.cached);
   let balanceAfter = billing.getSaldo(db, user.id, model.category);
   let status = upstreamError ? 'error' : 'ok';
   let message = '';
 
   try {
-    if (user.is_special !== 1 && biaya > 0) {
+    if (!layanan && biaya > 0) {
       const r = billing.potongSaldo(db, user.id, model.category, biaya);
       balanceAfter = r.saldoBaru;
     }
@@ -305,7 +368,12 @@ function prosesBarisSse(line, cb) {
   try { obj = JSON.parse(data); } catch (_) { return line; }
 
   if (obj.usage && typeof obj.usage.prompt_tokens === 'number') {
-    cb.onUsage({ prompt: obj.usage.prompt_tokens, completion: obj.usage.completion_tokens || 0 });
+    cb.onUsage({
+      prompt: obj.usage.prompt_tokens,
+      completion: obj.usage.completion_tokens || 0,
+      cached: (obj.usage.prompt_tokens_details
+        && obj.usage.prompt_tokens_details.cached_tokens) || 0,
+    });
   }
   if (obj.error) {
     cb.onError();

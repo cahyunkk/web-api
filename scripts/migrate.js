@@ -98,11 +98,14 @@ function normTime(v) {
   }
 
   let db = null;
+  let txAktif = false; // transaksional: gagal di tengah = ROLLBACK penuh (bukan DB setengah jadi)
   if (APPLY) {
     const { open } = require('../src/db');
     db = open(dbPath);
     db.exec(fs.readFileSync(path.join(__dirname, '..', 'src', 'schema.sql'), 'utf8'));
     p('DB baru:', dbPath);
+    db.txBegin();
+    txAktif = true;
   }
 
   // ================= HARGA DARI PANEL =================
@@ -110,6 +113,7 @@ function normTime(v) {
   const modelRatio = parseJsonOpt('ModelRatio', {});
   const modelPrice = parseJsonOpt('ModelPrice', {});
   const compRatio = parseJsonOpt('CompletionRatio', {});
+  const cacheRatio = parseJsonOpt('CacheRatio', {});
   const groupRatio = parseJsonOpt('GroupRatio', { default: 1 });
   const quotaPerUnit = Number(opt.QuotaPerUnit) || 500000;
 
@@ -167,6 +171,58 @@ function normTime(v) {
   }
   p(`saldo: ${saldoBefore.size} akun utama; sumber data.json untuk ${dataJsonSaldoUsed}; bayangan tergabung: ${shadowOf.size}`);
 
+  // ============ PENYESUAIAN KEBIJAKAN (dibuka untuk tinjauan) ============
+  // 1) aff_quota (saldo referral lama) -> saldo_murmer; saldo_referral = 0
+  //    (keputusan: konversi ke murmer — saldo_referral lama tak bisa dibelanjakan)
+  // 2) akun uji (nopal-gratis, pembeliuji) kini DIPOTONG saldo seperti buyer
+  //    biasa (bug kritis #2) -> diberi saldo awal murmer secukupnya
+  //    (env UJI_SALDO_MURMER, default 5.000.000 unit ≈ Rp160.000)
+  // Angka "sebelum" di bawah sudah mencakup penyesuaian ini; tiap baris dicetak
+  // terpisah supaya auditor bisa merekonstruksi nilai mentah sistem lama.
+  const UJI_SALDO = Number(process.env.UJI_SALDO_MURMER) > 0
+    ? Math.floor(Number(process.env.UJI_SALDO_MURMER)) : 5000000;
+  const UJI_AKUN = ['nopal-gratis', 'pembeliuji'];
+  const penyesuaian = [];
+  for (const u of aktif) {
+    if (SHADOW_RE.test(u.username || '')) continue;
+    const b = saldoBefore.get(u.id);
+    if (!b) continue;
+    const un = String(u.username);
+    const aff = Number(u.aff_quota) || 0;
+    if (aff > 0) {
+      penyesuaian.push({ un, alasan: 'aff_quota->murmer', dari: b.murmer, ke: b.murmer + aff });
+      b.murmer += aff;
+      b.source += '+aff';
+    }
+    if (UJI_AKUN.includes(un.toLowerCase())) {
+      const akhir = Math.max(b.murmer, UJI_SALDO);
+      if (akhir > b.murmer) {
+        penyesuaian.push({ un, alasan: 'saldo-awal-akun-uji', dari: b.murmer, ke: akhir });
+        b.murmer = akhir;
+        b.source += '+uji';
+      }
+    }
+  }
+  p(`penyesuaian kebijakan: ${penyesuaian.length} baris`);
+  for (const x of penyesuaian) {
+    p(`  - ${x.un}: murmer ${x.dari} -> ${x.ke} (+${x.ke - x.dari}, ${x.alasan})`);
+  }
+
+  // anti akun kembar: username beda huruf besar-kecil (Wang vs wang) = fatal
+  const ciSeen = new Map();
+  const ciDup = [];
+  for (const u of aktif) {
+    if (SHADOW_RE.test(u.username || '')) continue;
+    const l = String(u.username).toLowerCase();
+    if (ciSeen.has(l)) ciDup.push(`${ciSeen.get(l)} <> ${u.username}`);
+    else ciSeen.set(l, String(u.username));
+  }
+  if (ciDup.length) {
+    p('FATAL: username kembar (beda huruf besar-kecil) di sistem lama — perbaiki dulu sebelum migrasi:');
+    for (const d of ciDup) p('  - ' + d);
+    return selesai(3);
+  }
+
   // ================= PERKIRAAN ISI DB BARU (untuk laporan dry-run) =================
   const report = {
     users: [], tokens: { pendamping: 0, legacy: 0, special: 0, paket: 0, lain: 0 },
@@ -205,12 +261,14 @@ function normTime(v) {
     const created = normTime(u.created_at);
     const aff = String(u.aff_code || '');
     const referralUnits = Number(u.aff_quota) || 0;
+    // aff_quota sudah dikonversi ke saldo_murmer di penyesuaian kebijakan —
+    // kolom saldo_referral dikosongkan (tidak bisa dibelanjakan -> jangan nyangkut)
 
     if (!APPLY) {
       report.users.push({
         oldId: u.id, username, role, isSpecial, specialNote,
         murmer: sb.murmer, hype: sb.hype, source: sb.source,
-        diskon, referral: referralUnits, aff: aff || null,
+        diskon, referral: 0, affConverted: referralUnits, aff: aff || null,
       });
       return;
     }
@@ -221,14 +279,14 @@ function normTime(v) {
          group_name, diskon_murmer, diskon_hype)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       username, String(u.email || ''), String(u.password || ''), role, status, created, username,
-      sb.murmer, sb.hype, referralUnits, 0, aff, isSpecial, specialNote,
+      sb.murmer, sb.hype, 0, 0, aff, isSpecial, specialNote,
       String(u.group || 'default'), diskon, diskon
     );
     newUserId.set(u.id, r.lastInsertRowid);
     report.users.push({
       oldId: u.id, newId: r.lastInsertRowid, username, role, isSpecial, specialNote,
       murmer: sb.murmer, hype: sb.hype, source: sb.source,
-      diskon, referral: referralUnits,
+      diskon, referral: 0, affConverted: referralUnits,
     });
   };
 
@@ -296,7 +354,14 @@ function normTime(v) {
       const arr = String(t.model_limits).split(',').map((s) => s.trim()).filter(Boolean);
       if (arr.length) limits = JSON.stringify(arr);
     }
-    if (!t.unlimited_quota && Number(t.remain_quota) > 0) cap = Number(t.remain_quota);
+    // panel: remain_quota = SISA, used_quota = TERPAKAI. Sisa efektif sistem baru
+    // = cap - used -> cap = remain + used (jangan potong kuota dua kali).
+    // remain=0 & used>0 dulu jatuh ke cap=0 = TANPA BATAS (token habis jadi gratis!)
+    if (!t.unlimited_quota) {
+      const remain = Math.max(0, Number(t.remain_quota) || 0);
+      const used = Math.max(0, Number(t.used_quota) || 0);
+      if (remain > 0 || used > 0) cap = remain + used;
+    }
     // token ber-group khusus (mis. coa-nopal) tanpa model_limits eksplisit:
     // pertahankan perilaku lama dengan membatasi ke model abilities grup tsb
     if (!limits && t.group && t.group !== 'default' && groupAbilities.has(t.group)) {
@@ -381,6 +446,7 @@ function normTime(v) {
     const priceFlat = billing === 'flat' ? Math.round(Number(flatUsd) * quotaPerUnit) : 0;
     const ratio = Number(modelRatio[name]) || 0;
     const cr = Number(compRatio[name]) || 1;
+    const crCache = Number(cacheRatio[name]) || 1;
 
     if (!inKatalog && !khususGrup.length && ratio === 0 && billing === 'flat') {
       // model asing tanpa harga & tanpa kategori — catat, tidak dimasukkan
@@ -388,24 +454,31 @@ function normTime(v) {
       continue;
     }
 
+    // model TANPA HARGA jangan dipublikasikan/gratiskan (pemilik tetap bayar
+    // upstream) — nonaktifkan (bug sedang #13)
+    const tanpaHarga = billing === 'flat'
+      ? (priceFlat <= 0 && ratio <= 0)
+      : ratio <= 0;
+    const enabled = tanpaHarga ? 0 : 1;
+    if (tanpaHarga) {
+      report.issues.push(`model "${name}" tanpa harga (ModelPrice & ModelRatio kosong) — dinonaktifkan, tidak dipublikasikan`);
+    }
+
     const category = cat || 'murmer'; // khusus grup defaultkan murmer (dibatasi allowed_groups)
     const isPublic = inKatalog ? 1 : 0;
     const allowedGroups = khususGrup.length ? JSON.stringify(khususGrup) : '';
 
-    if (inKatalog) { if (category === 'murmer') report.models.murmer++; else report.models.hype++; }
-    else report.models.khusus++;
+    // hitung hanya yang benar-benar tampil (enabled) supaya laporan == isi DB
+    if (inKatalog && enabled) { if (category === 'murmer') report.models.murmer++; else report.models.hype++; }
+    else if (!inKatalog) report.models.khusus++;
 
-    if (billing === 'flat' && priceFlat === 0 && ratio === 0) {
-      report.issues.push(`model "${name}" tanpa harga (ModelPrice & ModelRatio kosong) — harga 0`);
-    }
-
-    hargaRows.push({ name, category, billing, ratio, cr, priceFlat, isPublic, allowedGroups });
+    hargaRows.push({ name, category, billing, ratio, cr, priceFlat, isPublic, allowedGroups, enabled });
 
     if (APPLY) {
       db.run(
-        `INSERT INTO models (name, category, billing, price_ratio, completion_ratio, price_flat, enabled, is_public, allowed_groups, sort_order)
-         VALUES (?,?,?,?,?,?,1,?,?,0)`,
-        name, category, billing, ratio, cr, priceFlat, isPublic, allowedGroups
+        `INSERT INTO models (name, category, billing, price_ratio, completion_ratio, cache_ratio, price_flat, enabled, is_public, allowed_groups, sort_order)
+         VALUES (?,?,?,?,?,?,?,?,?,?,0)`,
+        name, category, billing, ratio, cr, crCache, priceFlat, enabled, isPublic, allowedGroups
       );
     }
   }
@@ -528,6 +601,9 @@ function normTime(v) {
   // ---------- NOTICE awal ----------
   if (APPLY) {
     db.run(`INSERT INTO notices (body, active, updated_at) VALUES ('', 1, ?)`, Math.floor(Date.now() / 1000));
+    // semua tulisan selesai -> COMMIT (verifikasi di bawah membaca data final)
+    db.txCommit();
+    txAktif = false;
   }
 
   // ================= LAPORAN VERIFIKASI (SEBELUM vs SESUDAH) =================
@@ -603,6 +679,12 @@ function normTime(v) {
   return selesai(mismatch ? 3 : 0);
 
   function selesai(code) {
+    // batal di tengah transaksi -> buang semua tulisan (jangan tinggal DB setengah jadi)
+    if (APPLY && db && txAktif) {
+      try { db.txRollback(); } catch (_) {}
+      txAktif = false;
+      p('TRANSaksi DIBATALKAN (rollback) — tidak ada tulisan yang tersimpan.');
+    }
     fs.mkdirSync(path.join(__dirname, '..', 'data'), { recursive: true });
     const out = L.join('\n') + '\n';
     const file = path.join(__dirname, '..', 'data', `laporan-migrasi-${APPLY ? 'apply' : 'dryrun'}-${Date.now()}.txt`);

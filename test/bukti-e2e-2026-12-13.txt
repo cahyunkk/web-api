@@ -2,12 +2,14 @@
 > wanghost-web@1.0.0 test
 > node test/run-tests.js
 
-(node:3589) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(node:2526) ExperimentalWarning: SQLite is an experimental feature and might change at any time
 (Use `node --trace-warnings ...` to show where the warning was created)
 [admin] wang tambah saldo hype Rp5.000 untuk pembeli02
 [admin] wang perbarui notice (40 karakter)
 [internal] redeem REDE**** oleh pembeli02 -> hype 31250 unit
 [upstream] wh-gk-010 -> HTTP 502: {"error":{"message":"insufficient provider balance at upstream-provider-name"}}
+[upstream] kanal kanal-hype gagal, mencoba kanal berikutnya...
+[upstream] kanal kanal-mati-uji gagal, mencoba kanal berikutnya...
 
 == 1. MIGRASI (fixture sistem lama -> DB baru) ==
   LULUS  fixture dibuat (22 pembeli, 130 model)
@@ -20,6 +22,8 @@
   LULUS  30/30 akun cocok
   LULUS  hash password identik
   LULUS  katalog 50 murmer / 80 hype
+  LULUS  penyesuaian aff_quota -> murmer tercatat transparan
+  LULUS  saldo awal akun uji (pembeliuji) tercatat
   LULUS  token pendamping=22, legacy=22
   LULUS  akun khusus dipertahankan
 
@@ -80,13 +84,15 @@
 
 == 10. TOP UP QRIS DRY-RUN (Rp1.000) ==
   LULUS  order murmer dibuat
-  LULUS  total bayar = nominal + kode unik 1-99 — total=1042 kode=42
+  LULUS  total bayar = nominal + kode unik 1-99 — total=1091 kode=91
   LULUS  QRIS tampil di halaman
-  LULUS  saldo murmer +31250 unit persis — 101196 -> 132446
+  LULUS  saldo murmer +31250 unit persis — 101163 -> 132413
   LULUS  saldo hype TIDAK berubah saat top up murmer
   LULUS  order lunas
   LULUS  saldo hype +31250 unit persis — 20721 -> 51971
   LULUS  saldo murmer TIDAK berubah saat top up hype
+  LULUS  POST ulang nominal sama -> order direuse (bukan dobel) — jumlah=1
+  LULUS  poller melunasi order tanpa halaman order dibuka — lunas=1 dicek=1 delta=46875 harap=46875 ref=dry-WHMXLXKE3J272882 st=pending paid=0
 
 == 10b. REFERRAL 5% ==
   LULUS  pembeli07 ber-inviter pembeli01
@@ -100,6 +106,7 @@
   LULUS  admin: halaman pembeli
   LULUS  admin tambah saldo hype +Rp5.000 = +156.250 unit — 21554 -> 177804
   LULUS  admin: saldo murmer pembeli02 tak tersentuh — 102750
+  LULUS  perubahan saldo admin tercatat di audit_log DB — pembeli02 hype Rp5.000 (156250 unit)
   LULUS  admin: halaman model
   LULUS  admin: halaman order top up
   LULUS  admin: halaman notice
@@ -107,13 +114,13 @@
   LULUS  buyer DITOLAK akses admin — status 403
 
 == 13. API INTERNAL BOT (X-Internal-Key) ==
-  LULUS  /internal/saldo — {"username":"pembeli01","murmer":{"unit":135571,"rupiah":4338.27},"hype":{"unit":51971,"rupiah":1663.07},"referral":{"un
+  LULUS  /internal/saldo — {"username":"pembeli01","murmer":{"unit":182413,"rupiah":5837.22},"hype":{"unit":51971,"rupiah":1663.07},"referral":{"un
   LULUS  /internal/pemakaian
   LULUS  /internal/redeem kode dipakai — {"ok":true,"username":"pembeli02","kategori":"hype","unit":31250,"rupiah":1000}
   LULUS  redeem -> saldo hype bertambah + kode terpakai
   LULUS  redeem dobel ditolak
   LULUS  /internal/tautkan
-  LULUS  /internal/topup per kategori (rantai bendahara) — total_murmer=3000
+  LULUS  /internal/topup per kategori (rantai bendahara) — total_murmer=4500
   LULUS  internal tanpa kunci -> 401
 
 == 14. HARGA TAMPIL = POTONGAN LOG (3 model/kategori) ==
@@ -134,7 +141,7 @@
 == 15. MODEL KHUSUS (coa-nopal) ==
   LULUS  token coa-nopal hanya melihat 4 modelnya — wh-coa-a,wh-coa-b,wh-coa-c,wh-coa-d
   LULUS  model coa TIDAK di katalog publik
-  LULUS  UNLI 10H: 17 model + plafon 500000 + kedaluwarsa sendiri — expires=2026-12-23T10:59:05.000Z
+  LULUS  UNLI 10H: 17 model + plafon 500000 + kedaluwarsa sendiri — expires=2026-12-23T14:19:54.000Z
   LULUS  UNLI /v1/models = 17 model — dapat 17
   LULUS  UNLI ditolak di luar 17 modelnya — status 403
 
@@ -145,4 +152,21 @@
 == 17. PROTEKSI LOGIN (RATE-LIMIT + HONEYPOT) ==
   LULUS  rate-limit login aktif setelah 8 percobaan
 
-RINGKASAN: 100 lulus, 0 gagal
+== 18. PERBAIKAN BUG REVIEW ==
+  LULUS  estimasi > saldo -> ditolak SEBELUM request ke upstream — status 400
+  LULUS  pesan tolak menyebut kategori + perkiraan biaya — Saldo murmer tidak cukup untuk permintaan ini. Perkiraan biaya Rp262, saldo Rp32. Silakan top up kategori murmer atau kurangi max_tokens.
+  LULUS  tidak ada biaya dipotong (hanya log tolak)
+  LULUS  saldo negatif (utang) memblokir request berikut — status 400
+  LULUS  max_tokens > batas ditolak — max_tokens melebihi batas 32768.
+  LULUS  akun uji (pembeliuji) DIPOTONG saldo — saldo 0 ditolak — Saldo murmer Anda habis. Silakan top up kategori murmer untuk melanjutkan.
+  LULUS  akun uji jalan normal setelah saldo diisi — status 200
+  LULUS  akun layanan (wang) tetap bebas saldo — status 200
+  LULUS  akun layanan tidak dipotong sama sekali
+  LULUS  stream tanpa stream_options tetap memuat usage (include_usage disuntik)
+  LULUS  failover: kanal mati -> kanal sehat tetap melayani — status 200
+  LULUS  ?key= di URL relay ditolak — status 400
+  LULUS  ?key= di URL internal ditolak — status 401
+  LULUS  browser belum login -> redirect /masuk — status 302 loc=/masuk?next=%2Fdompet
+  LULUS  satu WA = satu akun (konflik 409) — t1=200 t2=409 {"error":"Nomor sudah terikat ke akun pembeli01."}
+
+RINGKASAN: 120 lulus, 0 gagal

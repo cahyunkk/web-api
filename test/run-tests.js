@@ -63,6 +63,8 @@ async function main() {
   ok('30/30 akun cocok', mig.includes('akun cocok: 30/30'));
   ok('hash password identik', mig.includes('hash password identik: 30/30 (lulus)'));
   ok('katalog 50 murmer / 80 hype', mig.includes('murmer=50 (target 50), hype=80 (target 80)'));
+  ok('penyesuaian aff_quota -> murmer tercatat transparan', mig.includes('aff_quota->murmer'));
+  ok('saldo awal akun uji (pembeliuji) tercatat', mig.includes('saldo-awal-akun-uji'));
   ok('token pendamping=22, legacy=22', mig.includes('pendamping=22, legacy=22'));
   ok('akun khusus dipertahankan', mig.includes('wang: ADA') && mig.includes('nopal-gratis: ADA'));
 
@@ -184,7 +186,8 @@ async function main() {
   ok('murmer habis -> ditolak', tolak.status >= 400, `status ${tolak.status}`);
   ok('pesan menyebut kategori murmer', /murmer/i.test(pesanTolak), pesanTolak);
   ok('hype pembeli03 tidak berubah', db.get('SELECT saldo_hype FROM users WHERE id=?', p3.id).saldo_hype === p3.saldo_hype);
-  // tetap bisa pakai hype
+  // tetap bisa pakai hype (beri ruang: estimasi memakai max_tokens disuntik 4096)
+  db.run('UPDATE users SET saldo_hype = saldo_hype + 100000 WHERE id=?', p3.id);
   const chatH3 = await fetchJson('/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokP3.token },
@@ -303,7 +306,13 @@ async function main() {
   judul('10. TOP UP QRIS DRY-RUN (Rp1.000)');
   async function topup(kategori) {
     const sebelum = db.get('SELECT saldo_murmer, saldo_hype FROM users WHERE id=?', user1.id);
-    const r = await fetchJson(`/topup?kategori=${kategori}&nominal=1000`);
+    // pembuatan order lewat POST (GET hanya tampilan — refresh tak menggandakan order)
+    const r = await fetchJson('/topup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `kategori=${kategori}&nominal=1000`,
+      redirect: 'manual',
+    });
     const order = db.get('SELECT * FROM topup_orders WHERE user_id=? ORDER BY id DESC LIMIT 1', user1.id);
     // halaman order (ikuti redirect)
     const hal = await fetchJson('/topup?order=' + encodeURIComponent(order.order_id));
@@ -331,6 +340,37 @@ async function main() {
     `${tuH.sebelum.saldo_hype} -> ${tuH.sesudah.saldo_hype}`);
   ok('saldo murmer TIDAK berubah saat top up hype', tuH.sesudah.saldo_murmer === tuH.sebelum.saldo_murmer);
 
+  // KRITIS #5: order yang tak pernah dibuka lagi tetap dilunasi poller latar,
+  // dan POST ulang nominal sama tidak menggandakan order (refresh aman)
+  await fetchJson('/topup', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'kategori=murmer&nominal=1500',
+    redirect: 'manual',
+  });
+  await fetchJson('/topup', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'kategori=murmer&nominal=1500',
+    redirect: 'manual',
+  });
+  const jmlPending1500 = db.get(
+    "SELECT COUNT(*) AS c FROM topup_orders WHERE user_id=? AND nominal_rupiah=1500 AND status='pending'",
+    user1.id).c;
+  ok('POST ulang nominal sama -> order direuse (bukan dobel)', jmlPending1500 === 1,
+    `jumlah=${jmlPending1500}`);
+  const oPoll = db.get(
+    "SELECT * FROM topup_orders WHERE user_id=? AND nominal_rupiah=1500 AND status='pending' ORDER BY id DESC LIMIT 1",
+    user1.id);
+  const wangpayMod = require('../src/wangpay');
+  wangpayMod.bayarDryRun(oPoll.qris_ref); // bayar tanpa membuka halaman order
+  const sblmPoll = db.get('SELECT saldo_murmer FROM users WHERE id=?', user1.id).saldo_murmer;
+  const rPoll = await app.pollTopup();
+  const ssdhPoll = db.get('SELECT saldo_murmer FROM users WHERE id=?', user1.id).saldo_murmer;
+  ok('poller melunasi order tanpa halaman order dibuka',
+    rPoll.lunas >= 1 && ssdhPoll === sblmPoll + Math.round(1500 * 31.25),
+    `lunas=${rPoll.lunas} dicek=${rPoll.dicek} delta=${ssdhPoll - sblmPoll} harap=${Math.round(1500 * 31.25)} ref=${oPoll && oPoll.qris_ref} st=${oPoll && oPoll.status} paid=${oPoll && oPoll.paid_at}`);
+
   // referral 5%
   judul('10b. REFERRAL 5%');
   const p7 = db.get("SELECT * FROM users WHERE username='pembeli07'"); // inviter = pembeli01
@@ -343,7 +383,12 @@ async function main() {
   // buat order langsung lewat jalur web sebagai p7
   cookie.jar = '';
   await fetchJson('/masuk', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'username=pembeli07&password=password-lama-123' });
-  await fetchJson('/topup?kategori=murmer&nominal=2000');
+  await fetchJson('/topup', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'kategori=murmer&nominal=2000',
+    redirect: 'manual',
+  });
   const o7 = db.get('SELECT * FROM topup_orders WHERE user_id=? ORDER BY id DESC LIMIT 1', p7.id);
   const wangpay2 = require('../src/wangpay');
   wangpay2.bayarDryRun(o7.qris_ref);
@@ -382,6 +427,10 @@ async function main() {
     hype02Sesudah === hype02Sebelum + 156250, `${hype02Sebelum} -> ${hype02Sesudah}`);
   const mur02 = db.get("SELECT saldo_murmer FROM users WHERE username='pembeli02'").saldo_murmer;
   ok('admin: saldo murmer pembeli02 tak tersentuh', mur02 === 102750, `${mur02}`);
+  const auditBaru = db.get("SELECT * FROM audit_log WHERE action='saldo.tambah' ORDER BY id DESC LIMIT 1");
+  ok('perubahan saldo admin tercatat di audit_log DB',
+    Boolean(auditBaru) && auditBaru.detail.includes('pembeli02'),
+    auditBaru ? auditBaru.detail : 'tidak ada');
   const adminModel = await fetchJson('/admin/model');
   ok('admin: halaman model', adminModel.status === 200 && adminModel.text.includes('wh-nut-001'));
   const adminOrder = await fetchJson('/admin/order');
@@ -541,6 +590,145 @@ async function main() {
     if (hal.text.includes('Terlalu banyak percobaan')) ditolak = true;
   }
   ok('rate-limit login aktif setelah 8 percobaan', ditolak);
+
+  // ---------- 18. PERBAIKAN BUG REVIEW (KRITIS #1, #2, #6, #8) ----------
+  judul('18. PERBAIKAN BUG REVIEW');
+
+  // KRITIS #1a: estimasi biaya dihitung SEBELUM request — saldo tak mampu -> tolak
+  cookie.jar = '';
+  const p5 = db.get("SELECT * FROM users WHERE username='pembeli05'");
+  const tokP5 = db.get("SELECT * FROM tokens WHERE user_id=? AND kind='pendamping'", p5.id);
+  const p5Sebelum = p5.saldo_murmer;
+  db.run('UPDATE users SET saldo_murmer=1000 WHERE id=?', p5.id); // < estimasi (prompt+4096)
+  const estTolak = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokP5.token },
+    body: JSON.stringify({ model: 'wh-nut-003', messages: [{ role: 'user', content: 'tes' }] }),
+  });
+  const estPesan = estTolak.body && estTolak.body.error ? estTolak.body.error.message : '';
+  ok('estimasi > saldo -> ditolak SEBELUM request ke upstream', estTolak.status >= 400,
+    `status ${estTolak.status}`);
+  ok('pesan tolak menyebut kategori + perkiraan biaya',
+    /murmer/.test(estPesan) && /erkiraan/i.test(estPesan), estPesan);
+  ok('tidak ada biaya dipotong (hanya log tolak)',
+    db.get('SELECT saldo_murmer FROM users WHERE id=?', p5.id).saldo_murmer === 1000);
+
+  // KRITIS #1b: saldo negatif = utang -> memblokir request berikutnya
+  db.run('UPDATE users SET saldo_murmer=-500 WHERE id=?', p5.id);
+  const utangTolak = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokP5.token },
+    body: JSON.stringify({ model: 'wh-nut-003', messages: [{ role: 'user', content: 'tes' }] }),
+  });
+  ok('saldo negatif (utang) memblokir request berikut', utangTolak.status >= 400,
+    `status ${utangTolak.status}`);
+  db.run('UPDATE users SET saldo_murmer=? WHERE id=?', p5Sebelum, p5.id);
+
+  // KRITIS #1c: batas max_tokens
+  const maxTolak = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokPendamping.token },
+    body: JSON.stringify({
+      model: 'wh-nut-003', max_tokens: 999999,
+      messages: [{ role: 'user', content: 'tes' }],
+    }),
+  });
+  const maxPesan = maxTolak.body && maxTolak.body.error ? maxTolak.body.error.message : '';
+  ok('max_tokens > batas ditolak', maxTolak.status >= 400 && /melebihi batas/.test(maxPesan),
+    maxPesan || `status ${maxTolak.status}`);
+
+  // KRITIS #2: akun uji DIPOTONG saldo; akun layanan tetap bebas
+  const pj = db.get("SELECT * FROM users WHERE username='pembeliuji'");
+  const tokPJ = db.get("SELECT * FROM tokens WHERE user_id=? AND kind='special'", pj.id);
+  db.run('UPDATE users SET saldo_murmer=0 WHERE id=?', pj.id);
+  const pjTolak = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokPJ.token },
+    body: JSON.stringify({ model: 'wh-nut-003', messages: [{ role: 'user', content: 'tes' }] }),
+  });
+  const pjPesan = pjTolak.body && pjTolak.body.error ? pjTolak.body.error.message : '';
+  ok('akun uji (pembeliuji) DIPOTONG saldo — saldo 0 ditolak', pjTolak.status >= 400 && /murmer/.test(pjPesan),
+    pjPesan || `status ${pjTolak.status}`);
+  db.run('UPDATE users SET saldo_murmer=5000000 WHERE id=?', pj.id);
+  const pjJalan = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokPJ.token },
+    body: JSON.stringify({ model: 'wh-nut-003', messages: [{ role: 'user', content: 'tes' }] }),
+  });
+  ok('akun uji jalan normal setelah saldo diisi', pjJalan.status === 200, `status ${pjJalan.status}`);
+
+  const wangU = db.get("SELECT * FROM users WHERE username='wang'");
+  const tokW = db.get("SELECT * FROM tokens WHERE user_id=? AND kind='special'", wangU.id);
+  const wangSaldoSebelum = { m: wangU.saldo_murmer, h: wangU.saldo_hype };
+  db.run('UPDATE users SET saldo_murmer=0, saldo_hype=0 WHERE id=?', wangU.id);
+  const wangJalan = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokW.token },
+    body: JSON.stringify({ model: 'wh-nut-003', messages: [{ role: 'user', content: 'tes' }] }),
+  });
+  ok('akun layanan (wang) tetap bebas saldo', wangJalan.status === 200, `status ${wangJalan.status}`);
+  const wangSesudah = db.get('SELECT saldo_murmer, saldo_hype FROM users WHERE id=?', wangU.id);
+  ok('akun layanan tidak dipotong sama sekali',
+    wangSesudah.saldo_murmer === 0 && wangSesudah.saldo_hype === 0);
+  db.run('UPDATE users SET saldo_murmer=?, saldo_hype=? WHERE id=?', wangSaldoSebelum.m, wangSaldoSebelum.h, wangU.id);
+
+  // KRITIS #6: stream TANPA stream_options pun tetap memakai usage asli (suntik)
+  const st2 = await fetch(BASE + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokPendamping.token },
+    body: JSON.stringify({
+      model: 'wh-nut-010', stream: true, // tanpa stream_options
+      messages: [{ role: 'user', content: 'tes usage' }],
+    }),
+  });
+  const teks2 = await st2.text();
+  ok('stream tanpa stream_options tetap memuat usage (include_usage disuntik)',
+    st2.status === 200 && /"usage"\s*:\s*\{[^}]*prompt_tokens/.test(teks2));
+
+  // KRITIS #8: failover kanal — kanal prioritas tinggi mati -> kanal sehat dipakai
+  db.run(
+    `INSERT INTO channels (name, base_url, api_key, models, model_mapping, category, priority, weight, status, created_at, other_headers)
+     VALUES ('kanal-mati-uji','http://127.0.0.1:9','x','["wh-nut-003"]','{}','dua',99,1,'active',?,'{}')`,
+    Math.floor(Date.now() / 1000)
+  );
+  const failover = await fetchJson('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokPendamping.token },
+    body: JSON.stringify({ model: 'wh-nut-003', messages: [{ role: 'user', content: 'tes failover' }] }),
+  });
+  ok('failover: kanal mati -> kanal sehat tetap melayani', failover.status === 200,
+    `status ${failover.status}`);
+  db.run("DELETE FROM channels WHERE name='kanal-mati-uji'");
+
+  // minor: API key lewat ?key= tidak diterima (bocor ke log URL)
+  const keyQ = await fetchJson('/v1/models?key=' + encodeURIComponent(tokPendamping.token));
+  ok('?key= di URL relay ditolak', keyQ.status >= 400, `status ${keyQ.status}`);
+  const intQ = await fetch(BASE + '/internal/saldo?username=pembeli01&key=kunci-internal-uji');
+  ok('?key= di URL internal ditolak', intQ.status === 401, `status ${intQ.status}`);
+
+  // minor: browser belum login -> redirect halaman masuk (bukan 401 JSON)
+  cookie.jar = '';
+  const br = await fetch(BASE + '/dompet', {
+    headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
+    redirect: 'manual',
+  });
+  ok('browser belum login -> redirect /masuk', br.status === 302 &&
+    (br.headers.get('location') || '').includes('/masuk'),
+    `status ${br.status} loc=${br.headers.get('location')}`);
+
+  // minor: satu nomor WA = satu akun (konflik ditolak)
+  const t1 = await fetchJson('/internal/tautkan', {
+    method: 'POST',
+    headers: { ...ik, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'pembeli01', wa: '628111000111' }),
+  });
+  const t2 = await fetchJson('/internal/tautkan', {
+    method: 'POST',
+    headers: { ...ik, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'pembeli02', wa: '628111000111' }),
+  });
+  ok('satu WA = satu akun (konflik 409)', t1.status === 200 && t2.status === 409,
+    `t1=${t1.status} t2=${t2.status} ${t2.text.slice(0, 80)}`);
 
   // ---------- RAPOR ----------
   console.log(hasil.join('\n'));

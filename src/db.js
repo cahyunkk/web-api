@@ -33,6 +33,8 @@ class DB {
     this.raw.exec('PRAGMA foreign_keys=ON;');
     this.raw.exec('PRAGMA busy_timeout=5000;');
     this._stmts = new Map();
+    this._txDepth = 0;
+    this._txSeq = 0;
   }
 
   _stmt(sql) {
@@ -52,9 +54,25 @@ class DB {
 
   all(sql, ...params) { return this._stmt(sql).all(...params); }
 
-  /** jalankan fn dalam transaksi */
+  /** jalankan fn dalam transaksi — sadar nesting (SAVEPOINT bila sudah di dalam tx) */
   tx(fn) {
+    if (this._txDepth > 0) {
+      const sp = 'sp_' + (++this._txSeq);
+      this.raw.exec('SAVEPOINT ' + sp);
+      this._txDepth++;
+      try {
+        const r = fn();
+        this.raw.exec('RELEASE ' + sp);
+        return r;
+      } catch (e) {
+        try { this.raw.exec('ROLLBACK TO ' + sp); this.raw.exec('RELEASE ' + sp); } catch (_) {}
+        throw e;
+      } finally {
+        this._txDepth--;
+      }
+    }
     this.raw.exec('BEGIN');
+    this._txDepth = 1;
     try {
       const r = fn();
       this.raw.exec('COMMIT');
@@ -62,8 +80,15 @@ class DB {
     } catch (e) {
       try { this.raw.exec('ROLLBACK'); } catch (_) {}
       throw e;
+    } finally {
+      this._txDepth = 0;
     }
   }
+
+  /** transaksi manual (untuk blok kode besar seperti migrasi) */
+  txBegin() { this.raw.exec('BEGIN'); this._txDepth = 1; }
+  txCommit() { this.raw.exec('COMMIT'); this._txDepth = 0; }
+  txRollback() { try { this.raw.exec('ROLLBACK'); } catch (_) {} this._txDepth = 0; }
 
   close() {
     try { this.raw.close(); } catch (_) {}

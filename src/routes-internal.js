@@ -16,7 +16,8 @@ function router(deps) {
   const r = express.Router();
 
   r.use((req, res, next) => {
-    const key = req.headers['x-internal-key'] || req.query.key || '';
+    // hanya header — ?key= di URL bocor ke log server/proxy
+    const key = req.headers['x-internal-key'] || '';
     if (!cfg.internalApiKey || key !== cfg.internalApiKey) {
       return res.status(401).json({ error: 'Unauthorized.' });
     }
@@ -70,12 +71,16 @@ function router(deps) {
     });
   }));
 
-  // .tautkan — ikat nomor WA ke akun
+  // .tautkan — ikat nomor WA ke akun (satu nomor = satu akun)
   r.post('/tautkan', wrap((req, res) => {
     const u = cariPengguna(req.body.username);
     if (!u) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
     const wa = String(req.body.wa || req.body.nomor || '').replace(/[^0-9]/g, '');
     if (wa.length < 8) return res.status(400).json({ error: 'Nomor WA tidak valid.' });
+    const pemilik = db.get('SELECT id, username FROM users WHERE wa_bind = ? AND id != ?', wa, u.id);
+    if (pemilik) {
+      return res.status(409).json({ error: `Nomor sudah terikat ke akun ${pemilik.username}.` });
+    }
     db.run('UPDATE users SET wa_bind = ? WHERE id = ?', wa, u.id);
     res.json({ ok: true, username: u.username, wa });
   }));
@@ -138,7 +143,8 @@ function router(deps) {
   function cariPengguna(x) {
     const s = String(x || '').trim();
     if (!s) return null;
-    return db.get('SELECT * FROM users WHERE username = ? OR email = ?', s, s);
+    // peka-huruf-kecil: Wang == wang (akun kembar dilarang di migrasi & daftar)
+    return db.get('SELECT * FROM users WHERE lower(username) = lower(?) OR lower(email) = lower(?)', s, s);
   }
 
   return r;

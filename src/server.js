@@ -18,7 +18,7 @@ function bukaDatabase() {
 function buatApp(db) {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: cfg.bodyLimit }));
   app.use(express.urlencoded({ extended: false, limit: '1mb' }));
   app.use('/static', express.static(path.join(__dirname, '..', 'public'), { maxAge: '1h' }));
   app.use(auth.sessionMiddleware(db));
@@ -42,6 +42,9 @@ function buatApp(db) {
 
   // Website pembeli
   app.use('/', require('./routes-web')(deps));
+
+  // poller top up (dijadwalkan di main(); diekspos untuk uji)
+  app.pollTopup = deps.pollTopup || (async () => ({ dicek: 0, lunas: 0, kedaluwarsa: 0 }));
 
   // 404
   app.use((req, res) => {
@@ -85,18 +88,34 @@ function buatApp(db) {
 }
 
 function main() {
+  // aturan pemilik: Turnstile WAJIB aktif di produksi — gagal cepat bila kosong
+  if (process.env.NODE_ENV === 'production' && !cfg.turnstileSecretKey) {
+    console.error('[wanghost] FATAL: TURNSTILE_SECRET_KEY kosong. Turnstile wajib aktif di produksi — isi .env lalu jalankan ulang.');
+    process.exit(1);
+  }
   const db = bukaDatabase();
   const app = buatApp(db);
   const server = app.listen(cfg.port, cfg.host, () => {
     console.log(`[wanghost] berjalan di http://${cfg.host}:${cfg.port} (db: ${cfg.dbPath}, driver: ${dbmod.kind})`);
     if (!cfg.sessionSecret) console.warn('[wanghost] PERINGATAN: SESSION_SECRET kosong — isi di .env untuk produksi.');
-    if (!cfg.turnstileSecretKey) console.warn('[wanghost] Turnstile tidak dikonfigurasi — memakai proteksi setara (rate-limit + honeypot).');
+    if (!cfg.turnstileSecretKey) console.warn('[wanghost] PERINGATAN: Turnstile belum dikonfigurasi — WAJIB di produksi (NODE_ENV=production akan menolak start tanpa ini).');
     if (cfg.wangpay.dryRun) console.warn('[wanghost] WangPay DRY RUN — pembayaran tidak nyata.');
   });
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
 
-  const tutup = () => { console.log('\n[wanghost] berhenti...'); db.close(); process.exit(0); };
+  // poller order top up: kredit tetap masuk walau pembeli menutup tab
+  const poller = setInterval(() => {
+    app.pollTopup().catch((e) => console.error('[poll-topup]', e.message));
+  }, cfg.topupPollMs);
+  if (poller.unref) poller.unref();
+
+  const tutup = () => {
+    console.log('\n[wanghost] berhenti...');
+    clearInterval(poller);
+    db.close();
+    process.exit(0);
+  };
   process.on('SIGINT', tutup);
   process.on('SIGTERM', tutup);
 }

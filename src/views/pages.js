@@ -217,14 +217,14 @@ ${order && order.status === 'lunas' ? `<div class="flash ok">Pembayaran lunas. S
 ${!order ? `
 <div class="card" style="max-width:520px">
   <h3>Buat order baru</h3>
-  <form method="get" action="/topup">
+  <form method="post" action="/topup">
     <label>Kategori tujuan</label>
     <select name="kategori">
       <option value="murmer" ${kat === 'murmer' ? 'selected' : ''}>murmer</option>
       <option value="hype" ${kat === 'hype' ? 'selected' : ''}>hype</option>
     </select>
-    <label>Nominal (Rupiah, minimum ${fmtRp(cfg.topupMinRupiah)})</label>
-    <input name="nominal" type="number" min="${cfg.topupMinRupiah}" step="1000" value="10000" required>
+    <label>Nominal (Rupiah, minimum ${fmtRp(cfg.topupMinRupiah)}, maksimum ${fmtRp(cfg.topupMaxRupiah)})</label>
+    <input name="nominal" type="number" min="${cfg.topupMinRupiah}" max="${cfg.topupMaxRupiah}" step="1000" value="10000" required>
     <p class="muted small">QRIS menampilkan kode unik 1&ndash;99 di atas nominal. Anda membayar total, yang masuk ke saldo hanya nominalnya.</p>
     <button class="btn amber" type="submit" style="width:100%">Lanjut — tampilkan QRIS</button>
   </form>
